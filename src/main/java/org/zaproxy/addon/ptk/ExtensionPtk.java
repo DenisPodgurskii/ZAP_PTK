@@ -482,6 +482,10 @@ final class PtkCloseContract {
         } else if (!"incomplete".equals(releaseStatus)) {
             return false;
         }
+        if (Boolean.TRUE.equals(closeDecision.get("publisherDrained"))
+                && !Boolean.TRUE.equals(closeDecision.get("matchedPublisherDrainReceipt"))) {
+            return false;
+        }
         return expectedSessionId != null
                 && !expectedSessionId.isBlank()
                 && expectedSessionId.equals(getString(closeDecision, "sessionId"))
@@ -2625,6 +2629,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                 trustedFields.put("completionStatus", completionStatus);
                 trustedFields.put("releaseStatus", releaseStatus);
                 trustedFields.put("publisherDrained", publisherDrained);
+                trustedFields.putAll(closeReceiptEvidence(zapid, closeDecision));
                 logContractPhase(
                         "control_close_request_returned",
                         zapid,
@@ -3737,6 +3742,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                     const terminalDecision = (latest) => {
                       const latestStatus = completionStatusOf(latest);
                       const closeIdentityVerified = latest
+                        && String(latest.sessionId || '') === sessionId
                         && String(latest.closeRequestId || '') === closeRequestId
                         && latest.closeRequestAck === true
                         && latest.idleVerified === true;
@@ -3745,6 +3751,23 @@ public class ExtensionPtk extends ExtensionAdaptor
                         return null;
                       }
                       const releaseStatus = String(latest.releaseStatus || '').toLowerCase();
+                      const receiptMatched = latest.publisherDrained === true;
+                      const reasonCode = (value) => {
+                        const code = String(value || '').toLowerCase();
+                        return /^(completed|stopped|cancelled|error|timeout|engine_incomplete|publisher_incomplete|partial|collection_failed|running|idle)$/.test(code)
+                          ? code : 'unknown';
+                      };
+                      const engineTerminalReasons = {};
+                      for (const name of ['DAST', 'IAST', 'SAST', 'SCA']) {
+                        const engine = latest.engines && latest.engines[name];
+                        if (engine) {
+                          engineTerminalReasons[name] = {
+                            status: reasonCode(engine.status),
+                            completionStatus: reasonCode(engine.completionStatus),
+                            collectionState: reasonCode(engine.collectionState)
+                          };
+                        }
+                      }
                       return {
                         ok: true,
                         participant: 'ptk',
@@ -3762,7 +3785,9 @@ public class ExtensionPtk extends ExtensionAdaptor
                         completionStatus: latestStatus,
                         releaseStatus,
                         idleVerified: latest.idleVerified === true,
-                        publisherDrained: latestStatus === 'completed' && releaseStatus === 'clean'
+                        publisherDrained: receiptMatched,
+                        matchedPublisherDrainReceipt: receiptMatched,
+                        engineTerminalReasons
                       };
                     };
                     (async () => {
@@ -4104,6 +4129,10 @@ public class ExtensionPtk extends ExtensionAdaptor
                     }
                 }
             }
+            Map<String, Object> receiptEvidence = closeReceiptEvidence(zapid, diagnostics);
+            if (!receiptEvidence.isEmpty()) {
+                summary.append(" receiptEvidence=").append(receiptEvidence);
+            }
 
             Map<String, Object> evidenceExtra = new LinkedHashMap<>();
             evidenceExtra.put("decision", decision != null ? decision : "unknown");
@@ -4127,6 +4156,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                     evidenceExtra.put("windowIndex", windowIndex);
                 }
             }
+            evidenceExtra.putAll(receiptEvidence);
             String scheduledTarget =
                     zapid != null && !zapid.isBlank() ? getEvidenceTargetUrl(zapid, null) : null;
             Object evidenceUrl = diagnostics != null ? diagnostics.get("windowUrl") : null;
@@ -4144,6 +4174,40 @@ public class ExtensionPtk extends ExtensionAdaptor
             } else {
                 LOGGER.debug(summary.toString());
             }
+        }
+
+        private Map<String, Object> closeReceiptEvidence(
+                String zapid, Map<String, Object> decision) {
+            if (zapid == null
+                    || decision == null
+                    || !PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                            decision, sessionIdByZapId.get(zapid), activeCloseRequestId(zapid))) {
+                return Map.of();
+            }
+            Map<String, Object> evidence = new LinkedHashMap<>();
+            evidence.put(
+                    "matchedPublisherDrainReceipt",
+                    Boolean.TRUE.equals(decision.get("matchedPublisherDrainReceipt")));
+            Map<String, Object> reportedEngines = getMapField(decision, "engineTerminalReasons");
+            Map<String, Object> safeEngines = new LinkedHashMap<>();
+            for (String name : List.of("DAST", "IAST", "SAST", "SCA")) {
+                Map<String, Object> reported = getMapField(reportedEngines, name);
+                if (reported.isEmpty()) {
+                    continue;
+                }
+                Map<String, String> codes = new LinkedHashMap<>();
+                for (String field : List.of("status", "completionStatus", "collectionState")) {
+                    String code = getStringField(reported, field);
+                    if (code != null && code.matches("[a-z_]{1,32}")) {
+                        codes.put(field, code);
+                    }
+                }
+                if (!codes.isEmpty()) {
+                    safeEngines.put(name, codes);
+                }
+            }
+            evidence.put("engineTerminalReasons", safeEngines);
+            return evidence;
         }
 
         private String summarizeProgressPayload(Map<String, Object> progressData) {
@@ -6184,6 +6248,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                 }
                 summaryExtra.put("releaseStatus", "incomplete");
                 summaryExtra.put("releaseClean", false);
+                summaryExtra.putAll(closeReceiptEvidence(zapid, closeDecision));
                 markBrowserTaskClosed(
                         zapid,
                         browserid,
@@ -6262,6 +6327,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                             "closeRequestAck", cleanSnapshot.closeRequest().acknowledged());
                 }
             }
+            summaryExtra.putAll(closeReceiptEvidence(zapid, closeDecision));
             markBrowserTaskClosed(
                     zapid,
                     browserid,

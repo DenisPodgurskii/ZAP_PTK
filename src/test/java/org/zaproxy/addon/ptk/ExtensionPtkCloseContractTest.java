@@ -227,6 +227,72 @@ class ExtensionPtkCloseContractTest {
     }
 
     @Test
+    void incompleteTerminalUsesOnlyMatchedTruePublisherReceiptForDrain() {
+        Map<String, Object> decision = new LinkedHashMap<>();
+        decision.put("trustedRunnerVerified", true);
+        decision.put("trustedRunner", "ptk-zap-control-v1");
+        decision.put("source", "webdriver_extension_runner");
+        decision.put("decision", "safe_to_close");
+        decision.put("scanState", "engine_incomplete");
+        decision.put("completionStatus", "engine_incomplete");
+        decision.put("releaseStatus", "incomplete");
+        decision.put("terminalFinalized", true);
+        decision.put("idleVerified", true);
+        decision.put("closeRequestAck", true);
+        decision.put("sessionId", "ptk-session-1");
+        decision.put("closeRequestId", "close-1");
+
+        decision.put("publisherDrained", true);
+        decision.put("matchedPublisherDrainReceipt", true);
+        assertTrue(
+                PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                        decision, "ptk-session-1", "close-1"));
+        PtkZapSessionState state = new PtkZapSessionState("zap-receipt");
+        state.rememberReleaseState("engine_incomplete", "incomplete");
+        state.recordProgress(
+                "browser-1",
+                "ptk-session-1",
+                100,
+                "engine_incomplete",
+                "terminal",
+                true,
+                2,
+                true,
+                null,
+                1_000L);
+        assertTrue(state.snapshot().isV2TerminalAndDrained());
+        assertFalse(state.snapshot().isV2ReleaseClean());
+        assertTrue(state.snapshot().isV2ReleaseIncomplete());
+
+        decision.put("publisherDrained", false);
+        decision.put("matchedPublisherDrainReceipt", false);
+        assertTrue(
+                PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                        decision, "ptk-session-1", "close-1"));
+        assertFalse(Boolean.TRUE.equals(decision.get("publisherDrained")));
+
+        decision.remove("publisherDrained");
+        decision.remove("matchedPublisherDrainReceipt");
+        assertTrue(
+                PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                        decision, "ptk-session-1", "close-1"));
+        assertFalse(Boolean.TRUE.equals(decision.get("publisherDrained")));
+
+        decision.put("publisherDrained", true);
+        decision.put("matchedPublisherDrainReceipt", false);
+        assertFalse(
+                PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                        decision, "ptk-session-1", "close-1"));
+        decision.put("matchedPublisherDrainReceipt", true);
+        assertFalse(
+                PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                        decision, "ptk-session-1", "wrong-close"));
+        assertFalse(
+                PtkCloseContract.isTrustedRunnerTerminalCloseDecision(
+                        decision, "wrong-session", "close-1"));
+    }
+
+    @Test
     void callbackRunnerRequiresEffectiveZapAutomationAndChromiumBrowser() {
         String callbackUrl = "https://zap/zapCallBackUrl/secret?zapenable=true&zapid=zap-1";
 
