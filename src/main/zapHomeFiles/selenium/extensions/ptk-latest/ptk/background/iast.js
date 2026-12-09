@@ -1395,11 +1395,16 @@ export class ptk_iast {
         const allReasons = Array.from(new Set([...(current.reasons || []).filter(entry => entry !== 'document_receipts_pending'), code]))
         const reasons = allReasons.length > 16 ? [...allReasons.slice(0, 15), 'reason_capacity_exceeded'] : allReasons
         const amount = Number.isSafeInteger(count) && count >= 0 ? count : 1
+        const lossCount = Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.lossCount || 0) + amount)
+        const recordsRejected = Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.recordsRejected || 0) + (rejected ? amount : 0))
+        const changed = current.status !== 'partial'
+            || reasons.length !== (current.reasons || []).length
+            || reasons.some((entry, index) => entry !== current.reasons[index])
+            || lossCount !== (current.counters?.lossCount || 0)
+            || recordsRejected !== (current.counters?.recordsRejected || 0)
+        if (!changed) return true
         this.scanResult.scanCompleteness = { schemaVersion: 2, revision: Math.min(Number.MAX_SAFE_INTEGER, (current.revision || 0) + 1),
-            status: 'partial', reasons, counters: {
-                lossCount: Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.lossCount || 0) + amount),
-                recordsRejected: Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.recordsRejected || 0) + (rejected ? amount : 0))
-            }, terminal: current.terminal === true }
+            status: 'partial', reasons, counters: { lossCount, recordsRejected }, terminal: current.terminal === true }
         this.updateScanResult()
         return true
     }

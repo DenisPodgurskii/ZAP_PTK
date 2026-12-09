@@ -338,6 +338,143 @@ class ExtensionPtkCloseContractTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void publisherAcknowledgementAloneDoesNotRenewProgressActivity() throws Exception {
+        ExtensionPtk extension = new ExtensionPtk();
+        ExtensionPtk.CallBackImplementor callback = extension.new CallBackImplementor();
+        String zapid = UUID.randomUUID().toString();
+        Map<String, Object> first = progressPayload(1_000L, 10);
+        first.put("zapid", zapid);
+        first.put("browserid", "browser-1");
+        first.put("contractVersion", 2);
+        first.put("activitySeq", 1);
+        ((Map<String, Object>) first.get("publisher")).put("lastAckedBatchSeq", 1);
+        postProgress(callback, first);
+
+        PtkZapSessionState owner = sessionStateByZapId(extension).get(zapid);
+        assertNotNull(owner);
+        Long firstActivityAt = owner.newestActivityAt();
+        assertNotNull(firstActivityAt);
+        Map<String, Object> second = progressPayload(2_000L, 10);
+        second.put("zapid", zapid);
+        second.put("browserid", "browser-1");
+        second.put("contractVersion", 2);
+        second.put("activitySeq", 2);
+        ((Map<String, Object>) second.get("publisher")).put("lastAckedBatchSeq", 2);
+        while (System.currentTimeMillis() <= firstActivityAt) {
+            Thread.sleep(1);
+        }
+        postProgress(callback, second);
+        assertEquals(firstActivityAt, owner.newestActivityAt());
+        assertEquals(
+                PtkCloseContract.canonicalProgressSummary(first),
+                PtkCloseContract.canonicalProgressSummary(second));
+
+        Map<String, Object> genuineWork = progressPayload(3_000L, 11);
+        genuineWork.put("zapid", zapid);
+        genuineWork.put("browserid", "browser-1");
+        genuineWork.put("contractVersion", 2);
+        genuineWork.put("activitySeq", 3);
+        ((Map<String, Object>) genuineWork.get("publisher")).put("lastAckedBatchSeq", 2);
+        postProgress(callback, genuineWork);
+        assertTrue(owner.newestActivityAt() > firstActivityAt);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void idleSpiderClockReplayIgnoresRepeatedAcknowledgementsButTracksGenuineWork()
+            throws Exception {
+        class IdleSpiderClock {
+            @SuppressWarnings("unused")
+            private long lastEventReceivedtime = 1_000L;
+        }
+        IdleSpiderClock spider = new IdleSpiderClock();
+        Field clock = IdleSpiderClock.class.getDeclaredField("lastEventReceivedtime");
+        clock.setAccessible(true);
+        ExtensionPtk extension = new ExtensionPtk();
+        Field selectedClock =
+                ExtensionPtk.class.getDeclaredField("clientSpiderLastEventReceivedTimeField");
+        selectedClock.setAccessible(true);
+        selectedClock.set(extension, clock);
+        Method touch =
+                ExtensionPtk.class.getDeclaredMethod(
+                        "touchClientSpiderActivity", Object.class, long.class);
+        touch.setAccessible(true);
+
+        PtkZapSessionState owner = new PtkZapSessionState("owner-1");
+        Map<String, Object> initial = progressPayload(1_000L, 10);
+        ((Map<String, Object>) initial.get("publisher")).put("lastAckedBatchSeq", 1);
+        owner.recordProgress(
+                "browser-1",
+                "session-1",
+                35,
+                "running",
+                PtkCloseContract.canonicalProgressSummary(initial),
+                false,
+                2,
+                false,
+                1,
+                1_000L);
+        int touches = 0;
+        for (int sequence = 2; sequence <= 70; sequence++) {
+            Map<String, Object> onlyAck = progressPayload(sequence * 1_000L, 10);
+            ((Map<String, Object>) onlyAck.get("publisher")).put("lastAckedBatchSeq", sequence);
+            PtkZapSessionState.ProgressActivity update =
+                    owner.recordProgress(
+                            "browser-1",
+                            "session-1",
+                            35,
+                            "running",
+                            PtkCloseContract.canonicalProgressSummary(onlyAck),
+                            false,
+                            2,
+                            false,
+                            sequence,
+                            sequence * 1_000L);
+            if (update.progressChanged() || update.sessionEstablished()) {
+                assertEquals(true, touch.invoke(extension, spider, sequence * 1_000L));
+                touches++;
+            }
+        }
+        assertEquals(0, touches, "acknowledgements must not cause spider clock writes");
+        assertEquals(1_000L, clock.getLong(spider));
+        assertEquals(1_000L, owner.newestActivityAt());
+
+        Map<String, Object> realProgress = progressPayload(71_000L, 11);
+        PtkZapSessionState.ProgressActivity changed =
+                owner.recordProgress(
+                        "browser-1",
+                        "session-1",
+                        35,
+                        "running",
+                        PtkCloseContract.canonicalProgressSummary(realProgress),
+                        false,
+                        2,
+                        false,
+                        71,
+                        71_000L);
+        assertTrue(changed.progressChanged());
+        assertEquals(true, touch.invoke(extension, spider, 71_000L));
+        assertEquals(71_000L, clock.getLong(spider));
+    }
+
+    private static void postProgress(
+            ExtensionPtk.CallBackImplementor callback, Map<String, Object> progress)
+            throws Exception {
+        HttpMessage message = new HttpMessage();
+        message.getRequestHeader().setURI(new URI("https://zap/test/ptk/progress", true));
+        message.getRequestHeader().setMethod("POST");
+        message.getRequestBody().setBody(new com.google.gson.Gson().toJson(progress));
+        callback.handleCallBack(message, null);
+        assertEquals(
+                "OK",
+                com.google.gson.JsonParser.parseString(message.getResponseBody().toString())
+                        .getAsJsonObject()
+                        .get("result")
+                        .getAsString());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void canonicalProgressSummaryIgnoresExtensionActivityAndModuleDeliveryCounters() {
         Map<String, Object> first = progressPayload(1_000L, 10);
         Map<String, Object> second = progressPayload(1_000L, 10);

@@ -549,7 +549,6 @@ final class PtkCloseContract {
             if (drained instanceof Boolean) {
                 appendSummaryField(summary, "pdr", drained);
             }
-            appendSummaryField(summary, "lab", getInteger(publisher, "lastAckedBatchSeq"));
         }
         Object enginesValue = progressData.get("engines");
         if (!(enginesValue instanceof Map<?, ?> engines) || engines.isEmpty()) {
@@ -5087,9 +5086,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                         }
                         if (!terminalProgress
                                 && !manualModeCallbackOnly
-                                && (progressChanged
-                                        || sessionEstablished
-                                        || hasRecentMeaningfulActivity(zapid, finishedAt))) {
+                                && (progressChanged || sessionEstablished)) {
                             touchActiveClientSpidersForPtkActivity(
                                     zapid,
                                     evidenceTargetUrl,
