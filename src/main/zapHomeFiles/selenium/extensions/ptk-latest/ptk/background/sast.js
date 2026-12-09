@@ -859,7 +859,8 @@ export class ptk_sast {
     const present = new Set(nativeScripts.map(script => script.src));
     const outsideEpoch = entry.initialDocuments.has(this._nativeDocumentKey(identity));
     const missing = new Set([...originalScripts, ...payload.scripts].filter(script => script.src && !present.has(script.src)).map(script => script.src));
-    const gaps = entry.gaps.filter(gap => !gap.documentId || gap.documentId === identity.documentId && gap.frameId === identity.frameId);
+    const gaps = entry.gaps.filter(gap => gap.reason !== 'sast_push_unavailable'
+      && (!gap.documentId || gap.documentId === identity.documentId && gap.frameId === identity.frameId));
     // A current intermediate snapshot is not native acquisition closure. Keep
     // exact refs in the charged native obligation, while analysing available
     // originals now. Only captured bodies (not a later DOM omission) resolve it.

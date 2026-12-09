@@ -1000,7 +1000,15 @@ function buildIastBucketSourceDetail(bucket = {}, representativeFinding = null) 
     return parts.join(" · ")
 }
 
-function buildIastDiscoveryItem(bucket, groupKey, index) {
+function findIastOperationObservation(bucket, scanResult) {
+    const ids = new Set((Array.isArray(bucket?.evidenceRefs) ? bucket.evidenceRefs : [])
+        .filter(ref => ref?.type === 'runtimeEvent' && ref.id).map(ref => ref.id))
+    if (!ids.size) return null
+    return (Array.isArray(scanResult?.runtimeEvents) ? scanResult.runtimeEvents : [])
+        .find(event => ids.has(event?.id) && event?.operationObservation?.operationId) || null
+}
+
+function buildIastDiscoveryItem(bucket, groupKey, index, scanResult = null) {
     if (!bucket) return ""
     const risk = discoveryBucketSeverityModel(bucket)
     const severity = risk.severity
@@ -1011,13 +1019,24 @@ function buildIastDiscoveryItem(bucket, groupKey, index) {
     const details = discoveryBucketDetails(bucket)
     const route = parseIastRouteKey(bucket.routeKey)
     const sink = formatIastSinkLabel(bucket.sinkId)
-    const whyInteresting = buildIastDiscoveryWhyInteresting(bucket)
-    const nextCheck = buildIastDiscoveryNextCheck(bucket)
+    const operationEvent = findIastOperationObservation(bucket, scanResult)
+    const ambiguous = operationEvent?.signalCode === 'ambiguous_source_attribution'
+    const networkUse = operationEvent?.signalFamily === 'network_use'
+    const whyInteresting = ambiguous
+        ? `Ambiguous source attribution: one ${formatIastSinkLabel(operationEvent.sinkId)} operation matched multiple candidates; no source was selected.`
+        : networkUse
+            ? `Network use observed: ${formatIastDiscoveryLabel(operationEvent.signalCode)} at ${formatIastSinkLabel(operationEvent.sinkId)}.`
+            : buildIastDiscoveryWhyInteresting(bucket)
+    const nextCheck = ambiguous
+        ? 'Confirm which candidate source supplied the value before treating this as an attributed finding.'
+        : networkUse
+            ? 'Confirm destination trust and transferred data before treating this activity as exfiltration.'
+            : buildIastDiscoveryNextCheck(bucket)
     const representativeFinding = resolveRepresentativeIastBucketFinding(bucket)
     const representativeRequest = representativeFinding
         ? resolveRepresentativeIastBucketRequestEntry(representativeFinding)
         : null
-    const sourceDetail = buildIastBucketSourceDetail(bucket, representativeFinding)
+    const sourceDetail = operationEvent ? 'Unattributed operation observation' : buildIastBucketSourceDetail(bucket, representativeFinding)
     const sinkValuePreview = getIastSinkValuePreview(representativeFinding)
     const domTarget = getIastDomTargetSummary(representativeFinding)
     const traceFrame = extractMeaningfulIastTraceFrame(representativeFinding)
@@ -1035,6 +1054,14 @@ function buildIastDiscoveryItem(bucket, groupKey, index) {
         ...actions
     ]
     const actionsHtml = `<div style="margin-top:6px">${actionLinks.join(' &middot; ')}</div>`
+    if (operationEvent) {
+        const observation = operationEvent.operationObservation
+        details.push({ label: 'Action', value: observation.action || 'observed' })
+        details.push({ label: 'Candidate sources', value: (observation.candidates || []).map(candidate => candidate.key).join(', ')
+            || String(observation.candidateCount || 0) })
+        if (observation.truncated) details.push({ label: 'Candidate list', value: `Limited to ${observation.candidates.length} of ${observation.candidateCount}` })
+        if (networkUse) details.push({ label: 'Delivery confirmed', value: 'No' })
+    }
     const detailsHtml = details.map((entry) => {
         return `<div>${ptk_utils.escapeHtml(entry.label)}: ${renderIastBucketValue(entry.value)}</div>`
     }).join("")
@@ -1084,7 +1111,7 @@ function renderIastDiscovery(scanResult) {
             return discoveryBucketTitle(left, group.key).localeCompare(discoveryBucketTitle(right, group.key))
         })
         const itemsHtml = sorted.map((bucket) => {
-            const html = buildIastDiscoveryItem(bucket, group.key, renderIndex)
+            const html = buildIastDiscoveryItem(bucket, group.key, renderIndex, scanResult)
             renderIndex += 1
             return html
         }).join("")

@@ -28,12 +28,13 @@ let automationNonce = null;
 let automationMessageHandlerInstalled = false;
 let zapAutomationKeepaliveTimer = null;
 
-function sendRuntimeMessage(payload) {
-    if (typeof shared.sendRuntimeMessage === 'function') return shared.sendRuntimeMessage(payload);
+function sendRuntimeMessage(payload, onSynchronousError = null) {
+    if (typeof shared.sendRuntimeMessage === 'function') return shared.sendRuntimeMessage(payload, onSynchronousError);
     if (!runtime?.sendMessage) return Promise.resolve();
     try {
         return runtime.sendMessage(payload);
-    } catch (_) {
+    } catch (error) {
+        if (typeof onSynchronousError === 'function') onSynchronousError(error);
         return Promise.resolve();
     }
 }
@@ -207,7 +208,12 @@ function handleAutomationBridgeMessage(data) {
         requestId: data.requestId
     };
 
-    sendRuntimeMessage(payload).then((response) => {
+    let transportCause = null;
+    sendRuntimeMessage(payload, (error) => {
+        if (/^Extension context invalidated\.?$/i.test(String(error?.message || ''))) {
+            transportCause = 'extension_context_invalidated';
+        }
+    }).then((response) => {
         if (!response || typeof response !== 'object' || Object.keys(response).length === 0) {
             throw new Error('automation_background_no_response');
         }
@@ -223,7 +229,8 @@ function handleAutomationBridgeMessage(data) {
             source: 'ptk-extension',
             nonce: automationNonce,
             requestId: data.requestId,
-            error: error?.message || 'PTK automation error'
+            error: error?.message || 'PTK automation error',
+            ...(transportCause ? { transportCause } : {})
         });
     });
 }

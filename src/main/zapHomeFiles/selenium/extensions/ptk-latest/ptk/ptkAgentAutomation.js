@@ -263,7 +263,11 @@
                             ...(result?.sessionLookup ? { sessionLookup: result.sessionLookup } : {})
                         }
                     }
-                    return toAgentFailure(result?.error || 'session_status_failed', 'session_status_failed', result?.sessionLookup ? { sessionLookup: result.sessionLookup } : {})
+                    return toAgentFailure(result?.error || 'session_status_failed', 'session_status_failed', {
+                        ...(result?.sessionLookup ? { sessionLookup: result.sessionLookup } : {}),
+                        ...(result?.transportCause === 'extension_context_invalidated'
+                            ? { transportCause: result.transportCause } : {})
+                    })
                 }
                 const returnedSessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : ''
                 const requestedSessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : ''
@@ -317,7 +321,9 @@
             try {
                 const result = await automation.endSession(withAgentSessionScope(options))
                 if (result?.ok === false) {
-                    return toAgentFailure(result?.error || 'session_stop_failed', 'session_stop_failed')
+                    return toAgentFailure(result?.error || 'session_stop_failed', 'session_stop_failed',
+                        result?.transportCause === 'extension_context_invalidated'
+                            ? { transportCause: result.transportCause } : {})
                 }
 
                 return withNormalizedWorkflowStatus({

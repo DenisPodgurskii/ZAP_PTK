@@ -1,6 +1,6 @@
 // Generated from the two authoritative PTK automation entries. Do not edit.
-// automationBridge.js SHA-256: cfd8be71e7cde9ebde542dc5b7289752bff9b01e9f47d7b533b2cdd54ac333a3
-// ptkAgentAutomation.js SHA-256: ad4c3d4d429984a66f3f3d60c09bc829e9af23df894e8c4a92964e4bccaa6a6f
+// automationBridge.js SHA-256: c09e23f81557eecc776f9ad31e33ea3698d5e0cc1b89b9c90e8edd33511e0f70
+// ptkAgentAutomation.js SHA-256: ea65c8812bc32ba64f3fa69080c475754c004fb8afb06c30311fa733e1278f4a
 export function installPtkZapMainBootstrap(config) {
     if (!config || config.schema !== 'ptk-zap-main-bootstrap-v1' || config.enabled !== true
         || typeof config.version !== 'string' || !config.version || config.version.length > 64
@@ -132,7 +132,9 @@ export function installPtkZapMainBootstrap(config) {
 
         return {
             ...(response.sessionLookup ? { sessionLookup: response.sessionLookup } : {}),
-            ...(Array.isArray(response.warnings) ? { warnings: response.warnings } : {})
+            ...(Array.isArray(response.warnings) ? { warnings: response.warnings } : {}),
+            ...(response.transportCause === 'extension_context_invalidated'
+                ? { transportCause: response.transportCause } : {})
         }
     }
 
@@ -406,7 +408,7 @@ export function installPtkZapMainBootstrap(config) {
                 if (options?.wait !== false) {
                     currentSessionId = null
                 }
-                return { ok: false, error: err.message, stats: { vulnsCount: 0, bySeverity: {} } }
+                return { ok: false, error: err.message, stats: { vulnsCount: 0, bySeverity: {} }, ...diagnosticExtras(err) }
             }
         },
 
@@ -935,7 +937,11 @@ export function installPtkZapMainBootstrap(config) {
                             ...(result?.sessionLookup ? { sessionLookup: result.sessionLookup } : {})
                         }
                     }
-                    return toAgentFailure(result?.error || 'session_status_failed', 'session_status_failed', result?.sessionLookup ? { sessionLookup: result.sessionLookup } : {})
+                    return toAgentFailure(result?.error || 'session_status_failed', 'session_status_failed', {
+                        ...(result?.sessionLookup ? { sessionLookup: result.sessionLookup } : {}),
+                        ...(result?.transportCause === 'extension_context_invalidated'
+                            ? { transportCause: result.transportCause } : {})
+                    })
                 }
                 const returnedSessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : ''
                 const requestedSessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : ''
@@ -989,7 +995,9 @@ export function installPtkZapMainBootstrap(config) {
             try {
                 const result = await automation.endSession(withAgentSessionScope(options))
                 if (result?.ok === false) {
-                    return toAgentFailure(result?.error || 'session_stop_failed', 'session_stop_failed')
+                    return toAgentFailure(result?.error || 'session_stop_failed', 'session_stop_failed',
+                        result?.transportCause === 'extension_context_invalidated'
+                            ? { transportCause: result.transportCause } : {})
                 }
 
                 return withNormalizedWorkflowStatus({

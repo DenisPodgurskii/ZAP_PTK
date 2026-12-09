@@ -625,6 +625,7 @@ function createIastHookRuntimeState() {
         degraded: new Set(),
         failures: new Map(),
         globallyDisabled: new Set(),
+        suspended: false,
         runtimeState: 'normal'
     };
 }
@@ -1328,6 +1329,9 @@ function initIastRuleIndex(modulesJson, options = {}) {
     const nextSignature = String(options?.signature || '').trim()
         || buildIastModulesSignature(modulesJson, options?.scanStrategy || null);
     if (nextSignature && IAST_MODULES_SIGNATURE === nextSignature) {
+        if (IAST_HOOK_GROUPS.suspended && IAST_RUNTIME_PLAN) {
+            applyIastRuntimePlan(IAST_RUNTIME_PLAN);
+        }
         flushPendingIastFindingReports();
         emitIastRuntimeHealthUpdate({ force: true });
         return false;
@@ -1986,6 +1990,7 @@ function disableIastRuntimeHooks(reason = 'inactive') {
     IAST_DEFERRED_WRITE_REPORTS.length = 0;
     IAST_HOOK_GROUPS.enabled = new Set();
     IAST_HOOK_GROUPS.globallyDisabled = new Set();
+    IAST_HOOK_GROUPS.suspended = true;
     IAST_HOOK_GROUPS.runtimeState = reason || 'inactive';
     emitIastRuntimeHealthUpdate({ force: true });
 }
@@ -2103,6 +2108,7 @@ function applyIastRuntimePlan(runtimePlan) {
         : [];
     const enabled = new Set(installGroups.length ? installGroups : (runtimePlan?.activeHookGroups || []));
     IAST_HOOK_GROUPS.enabled = enabled;
+    IAST_HOOK_GROUPS.suspended = false;
     enabled.forEach(groupId => installHookGroup(groupId));
     updateIastHookRuntimeState();
     emitIastRuntimeHealthUpdate({ force: true });
@@ -4950,11 +4956,15 @@ function reportRuntimeSignal({
     const url = window.location.href;
     const method = context?.method || 'GET';
     const normalizedSignalCode = signalCode || 'iast_runtime_signal';
-    const sourceMeta = buildRuntimeSignalSourceMeta(value, {
-        sourceKind: context?.sourceKind || null,
-        sourceKey: context?.sourceKey || null
-    });
-    if (!sourceMeta.match || !shouldEmitRuntimeSignalForSource(sourceMeta.sourceKind)) {
+    const operationObservation = context?.operationObservation?.operationId
+        ? context.operationObservation : null;
+    const sourceMeta = operationObservation
+        ? { match: null, sourceKind: null, sourceKey: null, sourceValuePreview: null }
+        : buildRuntimeSignalSourceMeta(value, {
+            sourceKind: context?.sourceKind || null,
+            sourceKey: context?.sourceKey || null
+        });
+    if (!operationObservation && (!sourceMeta.match || !shouldEmitRuntimeSignalForSource(sourceMeta.sourceKind))) {
         return;
     }
     const detection = context?.detection && typeof context.detection === 'object'
@@ -4977,7 +4987,8 @@ function reportRuntimeSignal({
         safeRuntimeSignalPart(normalizedSignalCode, 'signal'),
         safeRuntimeSignalPart(sourceMeta.sourceKind, 'unknown'),
         safeRuntimeSignalPart(sourceMeta.sourceKey, 'none'),
-        safeRuntimeSignalPart(routing.route || url, 'route')
+        safeRuntimeSignalPart(routing.route || url, 'route'),
+        ...(operationObservation ? [safeRuntimeSignalPart(operationObservation.operationId, 'operation')] : [])
     ].join(':');
     const event = {
         id: `runtimeevent:${signalKey}`,
@@ -5022,6 +5033,7 @@ function reportRuntimeSignal({
         observedAt: context?.observedAt || null,
         sinkContext,
         sourceValuePreview: sourceMeta.sourceValuePreview || null,
+        ...(operationObservation ? { operationObservation } : {}),
         time: Date.now(),
         evidenceRefs: []
     };
@@ -6559,6 +6571,110 @@ function maybeReportTaintedValue(value, info = {}, contextExtras = {}, matchOver
     return qualifyIastSinkObservation(observation);
 }
 
+function collectIastAmbiguousDomSources(pairs, value, taintEntry) {
+    const byKey = new Map();
+    for (const { source } of pairs) {
+        if (!source?.key || byKey.has(source.key)) continue;
+        byKey.set(source.key, { source });
+    }
+    const groups = new Map();
+    for (const entry of byKey.values()) {
+        const raw = entry.source.raw ?? entry.source.value;
+        if (raw == null) continue;
+        if (!['string', 'boolean', 'number', 'bigint'].includes(typeof raw)) continue;
+        const key = JSON.stringify([typeof raw, String(raw)]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(entry);
+    }
+    const ambiguous = [];
+    const ambiguousKeys = new Set();
+    for (const group of groups.values()) {
+        if (group.length < 2) continue;
+        const independentlyBound = group.filter(({ source }) => {
+            if (!source.sourceId || source.sourceId !== taintEntry?.taint?.sourceId
+                || group.filter(entry => entry.source.sourceId === source.sourceId).length !== 1) return false;
+            const grade = classifyIastShadowSource(value, source, taintEntry);
+            // A source ID on a repeated primitive fingerprint cannot prove
+            // which equal value supplied this operation.
+            return (taintEntry.matchType === 'id' && source.acquisition === 'instrumented_read')
+                || (grade.mechanism === 'instrumented_propagation'
+                    && grade.effectiveGrade === 'instrumented_propagation');
+        });
+        for (const entry of group) {
+            if (!independentlyBound.includes(entry)) ambiguousKeys.add(entry.source.key);
+            const related = entry.source.sourceId && entry.source.sourceId === taintEntry?.taint?.sourceId ? taintEntry : null;
+            const grade = classifyIastShadowSource(value, entry.source, related);
+            ambiguous.push({ key: entry.source.key, kind: entry.source.sourceKind || entry.source.kind || 'unknown',
+                acquisition: entry.source.acquisition || 'existing_other', evidenceGrade: grade.effectiveGrade,
+                independentlyBound: independentlyBound.includes(entry) });
+        }
+    }
+    ambiguous.sort((a, b) => a.key.localeCompare(b.key) || a.kind.localeCompare(b.kind));
+    return { ambiguousKeys, candidates: ambiguous, candidateCount: ambiguous.length };
+}
+
+const IAST_HTTP_EXFIL_SINKS = new Set([
+    'http.fetch.url', 'http.fetch.headers', 'http.xhr.open', 'http.xhr.send',
+    'http.xhr.setRequestHeader', 'http.navigator.sendBeacon', 'http.image.src'
+]);
+
+function classifyIastNetworkUse(sinkId, context, sources) {
+    if (!IAST_HTTP_EXFIL_SINKS.has(sinkId)) return null;
+    const rawDestination = context?.destUrl || context?.requestUrl || context?.url || null;
+    const target = buildNetworkTarget(rawDestination);
+    const explicit = context?.trust && typeof context.trust === 'object' ? context.trust : null;
+    const phase = context?.networkPhase || (sinkId === 'http.xhr.setRequestHeader' ? 'header_configured'
+        : sinkId === 'http.xhr.open' ? 'request_configured'
+            : sinkId === 'http.image.src' ? 'image_assignment' : 'request_invoked');
+    const attempted = !['header_configured', 'request_configured'].includes(phase);
+    const sensitiveSources = new Set(sources.filter(source => source?.taintKind === 'secret'
+        || ['jwt', 'token'].includes(getTokenDataKind(source?.raw ?? source?.value)))
+        .map(source => source.key));
+    const conflict = Boolean(target && (
+        (typeof context?.isCrossOrigin === 'boolean' && context.isCrossOrigin !== target.isCrossOrigin)
+        || (context?.networkTarget?.origin && context.networkTarget.origin !== target.origin)
+        || (explicit?.level === IAST_TRUST_LEVELS.SAME_ORIGIN && target.isCrossOrigin)
+        || (explicit?.level === IAST_TRUST_LEVELS.THIRD_PARTY && !target.isCrossOrigin)
+        || (explicit?.decision === IAST_TRUST_DECISIONS.BLOCK && !target.isCrossOrigin)
+    ));
+    const trusted = Boolean(target && !conflict && (explicit?.decision === IAST_TRUST_DECISIONS.ALLOW
+        || (!target.isCrossOrigin && explicit?.decision !== IAST_TRUST_DECISIONS.BLOCK)));
+    const untrusted = Boolean(target && !conflict && target.isCrossOrigin
+        && explicit?.decision === IAST_TRUST_DECISIONS.BLOCK);
+    const canReport = untrusted && attempted && sensitiveSources.size > 0;
+    const reason = !target ? 'unresolved_destination' : conflict ? 'trust_conflict'
+        : trusted ? 'trusted_network_use'
+            : untrusted && !sensitiveSources.size ? 'nonsensitive_network_use'
+                : untrusted && !attempted ? 'network_not_sent'
+                    : canReport ? 'sensitive_transfer_untrusted_destination' : 'unresolved_destination_trust';
+    return { target, phase, attempted, sensitiveSources, canReport, reason,
+        trust: trusted ? { level: target.isCrossOrigin ? (explicit?.level || IAST_TRUST_LEVELS.FIRST_PARTY) : IAST_TRUST_LEVELS.SAME_ORIGIN,
+            decision: IAST_TRUST_DECISIONS.ALLOW }
+            : untrusted ? { level: IAST_TRUST_LEVELS.THIRD_PARTY, decision: IAST_TRUST_DECISIONS.BLOCK }
+                : { level: IAST_TRUST_LEVELS.UNKNOWN, decision: explicit?.decision || null } };
+}
+
+function emitIastOperationSignal({ operation, sinkId, signalFamily, reason, candidates, candidateCount,
+    context, action = null, trust = null, target = null }) {
+    if (!operation?.operationId) return;
+    const limit = IAST_OBSERVATION_LIMITS.relationships;
+    const truncated = candidateCount > limit;
+    if (truncated) recordIastObservationGap('operation_candidate_limit', true);
+    const operationObservation = {
+        operationId: operation.operationId, site: operation.site,
+        action, candidateCount, candidates: candidates.slice(0, limit), truncated,
+        completeness: { status: truncated ? 'limited' : operation.completeness.status,
+            reasons: truncated ? ['operation_candidate_limit'] : operation.completeness.reasons.slice(0, 16) }
+    };
+    reportRuntimeSignal({ signalFamily, signalCode: reason, sinkId, value: null, severity: 'info', context: {
+        operationObservation, method: context?.method || 'GET', requestUrl: context?.requestUrl || null,
+        destUrl: target?.url || context?.destUrl || null, destHost: target?.host || null,
+        destOrigin: target?.origin || null, isCrossOrigin: target?.isCrossOrigin ?? null,
+        headerName: context?.headerName || null, attribute: context?.attribute || null,
+        trust, detection: { reason, dataKind: IAST_DATA_KINDS.UNKNOWN, confidence: 50 }
+    } });
+}
+
 function qualifyIastSinkObservation(observation) {
     if (__IAST_DISABLE_HOOKS__ || !IAST_MODULES) return false;
     const {
@@ -6619,11 +6735,37 @@ function qualifyIastSinkObservation(observation) {
     }
     pairs.sort((a, b) => b.strength - a.strength || b.relationStrength - a.relationStrength
         || String(a.ruleEntry.ruleId).localeCompare(String(b.ruleEntry.ruleId)) || String(a.source.key).localeCompare(String(b.source.key)));
+    const distinctSources = Array.from(new Map(pairs.map(pair => [pair.source.key, pair.source])).values());
+    const domAttribution = sinkId === 'document.write' || sinkId === 'nav.iframe.srcdoc'
+        || String(sinkId || '').startsWith('dom.');
+    const ambiguity = domAttribution
+        ? collectIastAmbiguousDomSources(pairs, value, taintEntry)
+        : { ambiguousKeys: new Set(), candidates: [], candidateCount: 0 };
+    if (ambiguity.ambiguousKeys.size) {
+        emitIastOperationSignal({ operation, sinkId, signalFamily: 'client_execution',
+            reason: 'ambiguous_source_attribution', candidates: ambiguity.candidates,
+            candidateCount: ambiguity.candidateCount, context, action: 'dom_write' });
+    }
+    const networkUse = classifyIastNetworkUse(sinkId, context, distinctSources);
+    if (networkUse) {
+        const candidates = distinctSources.map(source => {
+            const related = source.sourceId && source.sourceId === taintEntry?.taint?.sourceId ? taintEntry : null;
+            const grade = classifyIastShadowSource(value, source, related);
+            return { key: source.key, kind: source.sourceKind || source.kind || 'unknown',
+                acquisition: source.acquisition || 'existing_other', evidenceGrade: grade.effectiveGrade,
+                sensitive: networkUse.sensitiveSources.has(source.key) };
+        }).sort((a, b) => a.key.localeCompare(b.key));
+        emitIastOperationSignal({ operation, sinkId, signalFamily: 'network_use', reason: networkUse.reason,
+            candidates, candidateCount: candidates.length, context, action: networkUse.phase,
+            trust: networkUse.trust, target: networkUse.target });
+    }
     let reported = false;
     let admitted = 0;
     for (const pair of pairs) {
         const ruleEntry = pair.ruleEntry;
         const primarySource = pair.source;
+        if (ambiguity.ambiguousKeys.has(primarySource.key)) continue;
+        if (networkUse && (!networkUse.canReport || !networkUse.sensitiveSources.has(primarySource.key))) continue;
         const filteredSources = [primarySource];
         if (typeof primarySource.key !== 'string' || primarySource.key.length > 512) {
             recordIastObservationGap('source_key_size_limit', true);
@@ -6698,6 +6840,18 @@ function qualifyIastSinkObservation(observation) {
             ? sourceRefsFromTaint(relationTaint.taint)
             : sourceRefsFromSubstring(filteredSources);
         applySourceSpecificSignals(nextContext, primarySource, sinkId);
+        if (networkUse) {
+            nextContext.trust = networkUse.trust;
+            nextContext.networkPhase = networkUse.phase;
+            nextContext.detection = Object.assign({}, nextContext.detection || {}, {
+                reason: 'sensitive_transfer_untrusted_destination',
+                dataKind: getTokenDataKind(primarySource.raw) === 'jwt' ? IAST_DATA_KINDS.JWT : IAST_DATA_KINDS.TOKEN,
+                confidence: 80,
+                details: Object.assign({}, nextContext.detection?.details || {}, {
+                    action: networkUse.phase, deliveryConfirmed: false
+                })
+            });
+        }
         if (sanitizerCheck.observed.length) {
             nextContext.sanitizerObserved = sanitizerCheck.observed;
             nextContext.confidencePenalty = 25;
@@ -9044,7 +9198,10 @@ if (!isTrustedTypesHtmlRestricted()) {
         const origSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
         if (origSetRequestHeader) {
             XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-                runIastHookGuard('hook.net.exfil', 'XMLHttpRequest.setRequestHeader.pre', () => {
+                const nativeResult = origSetRequestHeader.call(this, name, value);
+                this.__ptk_iast_headers = Array.isArray(this.__ptk_iast_headers) ? this.__ptk_iast_headers : [];
+                this.__ptk_iast_headers.push([name, value]);
+                runIastHookGuard('hook.net.exfil', 'XMLHttpRequest.setRequestHeader.post', () => {
                     const exfilHooksEnabled = isHookGroupEnabled('hook.net.exfil');
                     const m = exfilHooksEnabled ? matchesTaint(value) : null;
                     if (exfilHooksEnabled && m) {
@@ -9063,6 +9220,7 @@ if (!isTrustedTypesHtmlRestricted()) {
                             value,
                             requestUrl: this.__ptk_iast_url || null,
                             method: this.__ptk_iast_method || null,
+                            networkPhase: 'header_configured',
                             ...(networkContext || {})
                         }, m);
                     } else if (!exfilHooksEnabled) {
@@ -9076,9 +9234,7 @@ if (!isTrustedTypesHtmlRestricted()) {
                         });
                     }
                 });
-                this.__ptk_iast_headers = Array.isArray(this.__ptk_iast_headers) ? this.__ptk_iast_headers : [];
-                this.__ptk_iast_headers.push([name, value]);
-                return origSetRequestHeader.call(this, name, value);
+                return nativeResult;
             };
         }
 
@@ -9088,7 +9244,39 @@ if (!isTrustedTypesHtmlRestricted()) {
             const exfilHooksEnabled = isHookGroupEnabled('hook.net.exfil');
             const responseHooksEnabled = isHookGroupEnabled('hook.net.responses');
             runIastHookGuard('hook.net.exfil', 'XMLHttpRequest.send.pre', () => {
-                if (!networkHooksEnabled || body === undefined) return;
+                if (!networkHooksEnabled) return;
+                const networkTarget = this.__ptk_iast_networkTarget || buildNetworkTarget(this.__ptk_iast_url || null);
+                const networkContext = networkTarget ? {
+                    networkTarget,
+                    destUrl: networkTarget.url,
+                    destHost: networkTarget.host,
+                    destOrigin: networkTarget.origin,
+                    isCrossOrigin: networkTarget.isCrossOrigin,
+                    scheme: networkTarget.scheme
+                } : {};
+                if (exfilHooksEnabled) {
+                    for (const [name, value] of this.__ptk_iast_headers || []) {
+                        const match = matchesTaint(value);
+                        if (!match) continue;
+                        const binding = buildRuleBinding({ sinkId: 'http.xhr.setRequestHeader', fallbackType: 'xhr-header' });
+                        maybeReportTaintedValue(value, binding, {
+                            headerName: name, value, requestUrl: this.__ptk_iast_url || null,
+                            method: this.__ptk_iast_method || null, networkPhase: 'send_invoked',
+                            ...networkContext
+                        }, match);
+                    }
+                    const requestUrl = this.__ptk_iast_url || null;
+                    if (requestUrl && matchesTaint(requestUrl)) {
+                        const binding = buildObservedRuleBinding({ sinkId: 'http.xhr.open', value: requestUrl,
+                            context: { requestUrl, method: this.__ptk_iast_method || null, ...networkContext },
+                            fallbackType: 'http-exfiltration' });
+                        maybeReportTaintedValue(requestUrl, binding, {
+                            value: requestUrl, requestUrl, method: this.__ptk_iast_method || null,
+                            networkPhase: 'send_invoked', ...networkContext
+                        });
+                    }
+                }
+                if (body === undefined) return;
                 const contentType = extractContentTypeFromHeaders([this.__ptk_iast_headers]);
                 this.__ptk_iast_is_graphql = isLikelyGraphqlRequest(
                     this.__ptk_iast_url_resolved || this.__ptk_iast_url || null,
@@ -9097,15 +9285,6 @@ if (!isTrustedTypesHtmlRestricted()) {
                 );
                 const serialized = coerceBodyString(body);
                 if (exfilHooksEnabled && serialized && this.__ptk_iast_exfil_suspicious) {
-                    const networkTarget = this.__ptk_iast_networkTarget || buildNetworkTarget(this.__ptk_iast_url || null);
-                    const networkContext = networkTarget ? {
-                        networkTarget,
-                        destUrl: networkTarget.url,
-                        destHost: networkTarget.host,
-                        destOrigin: networkTarget.origin,
-                        isCrossOrigin: networkTarget.isCrossOrigin,
-                        scheme: networkTarget.scheme
-                    } : null;
                     maybeReportTaintedValue(serialized, {
                         type: 'http-exfiltration',
                         sink: 'XMLHttpRequest.send',
@@ -9114,7 +9293,8 @@ if (!isTrustedTypesHtmlRestricted()) {
                         method: this.__ptk_iast_method || null,
                         requestUrl: this.__ptk_iast_url || null,
                         value: serialized,
-                        ...(networkContext || {})
+                        networkPhase: 'send_invoked',
+                        ...networkContext
                     });
                 }
             });
@@ -9167,8 +9347,9 @@ if (!isTrustedTypesHtmlRestricted()) {
                     if (!isHookGroupEnabled('hook.net.exfil')) {
                         return desc.set.call(this, value);
                     }
+                    const nativeResult = desc.set.call(this, value);
                     runIastHookGuard('hook.net.exfil', 'HTMLImageElement.src.setter', () => {
-                        if (isSuspiciousExfilUrl(value)) {
+                        if (matchesTaint(value)) {
                             const networkContext = buildNetworkContext(value);
                             const observedBinding = buildObservedRuleBinding({
                                 sinkId: 'http.image.src',
@@ -9179,10 +9360,11 @@ if (!isTrustedTypesHtmlRestricted()) {
                             maybeReportTaintedValue(value, Object.assign({
                                 type: 'http-exfiltration',
                                 sink: 'image.src'
-                            }, observedBinding), Object.assign({ value, element: this, requestUrl: value }, networkContext || {}));
+                            }, observedBinding), Object.assign({ value, element: this, requestUrl: value,
+                                networkPhase: 'image_assignment' }, networkContext || {}));
                         }
                     });
-                    return desc.set.call(this, value);
+                    return nativeResult;
                 }
             });
         }

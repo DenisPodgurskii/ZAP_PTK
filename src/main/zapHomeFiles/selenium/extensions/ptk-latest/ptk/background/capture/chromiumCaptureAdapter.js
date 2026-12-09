@@ -1173,7 +1173,7 @@ export class ChromiumCaptureAdapter {
             if (!current() || after?.frame?.loaderId !== record.documentId || result.base64Encoded
                 || typeof result.content !== 'string' || !result.content.length || result.content.length * 2 > this.maxResourceBytes) throw new Error('unavailable')
             const source = { ...record, scriptId: `revalidated:${record.requestId}:${record.hop || 0}`,
-                sourceProvenance: 'browser-resource-revalidation', body: result.content, text: result.content, base64Encoded: false, complete: true }
+                sourceProvenance: 'browser-resource-revalidation', body: result.content, base64Encoded: false, complete: true }
             if ((grant ? grant.reserve(source) : this.admit(source, 'sources')) && current()) this._emit('script', source)
         } catch {
             if (grant) grant.reportGap()

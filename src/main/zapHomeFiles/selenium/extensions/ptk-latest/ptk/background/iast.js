@@ -1178,6 +1178,8 @@ export class ptk_iast {
         this._missingPageCounter = 0
         this._persistTimer = null
         this._persistDebounceMs = 1000
+        this._persistWriteTail = Promise.resolve()
+        this._dirtyAnalysisScans = new WeakSet()
         this.exportChunkStore = new ExportChunkStore({ prefix: "iast" })
         this.importTransfers = new Map()
         this._iastBufferAckedIds = new Set()
@@ -1528,17 +1530,24 @@ export class ptk_iast {
         } catch (_) { return false }
     }
 
-    _recordIastTerminalReply(tabId, reply, frameId = 0) {
+    _recordIastTerminalReply(tabId, reply, frameId = 0, terminalDocumentId = null) {
         const generation = reply?.context?.documentGeneration
         if (typeof generation !== 'string' || !generation || generation.length > 160 || reply?.state?.terminal !== true) return false
         const previous = Array.from(this._iastExpectedDocuments?.values() || []).find(entry =>
             entry.tabId === tabId && entry.frameId === frameId && entry.documentGeneration === generation)
-        const sender = { tab: { id: tabId }, frameId, ...(previous?.documentId ? { documentId: previous.documentId } : {}) }
+        if (terminalDocumentId && previous && previous.documentId !== terminalDocumentId) return false
+        const documentId = terminalDocumentId || previous?.documentId
+        const sender = { tab: { id: tabId }, frameId, ...(documentId ? { documentId } : {}) }
         // The response is from the current isolated top frame selected by the
         // extension, not a document ID or generation claimed by the page.
         const accepted = this._recordIastObservationState(reply.state, sender, reply, { currentDocumentVerified: true })
         if (reply.deliveryFailed === true) this.recordIastCompletenessGap('terminal_receipt_delivery_failed', 0)
         const current = previous?.receiptKey && this._iastObservationStates?.get(previous.receiptKey)
+        // An exact-document Stop can resolve after a later terminal revision
+        // already covered every observation from that same producer.
+        if (terminalDocumentId && current?.documentId === terminalDocumentId &&
+            Number.isSafeInteger(reply.state.revision) && current.revision > reply.state.revision &&
+            this._hasSettledIastDocumentReceipt(previous)) return true
         // The synchronous page snapshot may also have reached us through the
         // ordinary state channel before the clean response resolves.
         return accepted || !!(current && current.revision === reply.state.revision
@@ -1694,23 +1703,52 @@ export class ptk_iast {
         return true
     }
 
-    persistScanResult() {
-        const scanId = this.scanResult?.scanId || this.currentScanId
+    _markScanAnalysisDirty(scan = this.scanResult) {
+        if (!scan || typeof scan !== 'object') return
+        this._dirtyAnalysisScans ||= new WeakSet()
+        this._dirtyAnalysisScans.add(scan)
+    }
+
+    _refreshDirtyScanAnalysis(scan = this.scanResult) {
+        if (!scan || this.scanResult !== scan || !this._dirtyAnalysisScans?.has(scan)) return false
+        const previous = scan.analysis
+        scanResultStore._applyAnalysisSafe(scan, { force: true })
+        if (scan.analysis === previous) return false
+        this._dirtyAnalysisScans.delete(scan)
+        return true
+    }
+
+    persistScanResult(scan = this.scanResult) {
+        if (!scan || this.scanResult !== scan) return Promise.resolve()
+        const refreshed = this._refreshDirtyScanAnalysis(scan)
+        const scanId = scan.scanId || this.currentScanId
         const source = scanId ? scanResultStore.exportScanResult(scanId) : this.scanResult
         const cloned = this._cloneForStorage(source, { dropTabId: true }) || {}
         if (Array.isArray(cloned.rawFindings)) {
             delete cloned.rawFindings
         }
-        return ptk_storage.setItem(this.storageKey, cloned)
+        if (refreshed) this.broadcastScanUpdate()
+        // Keep writes ordered across scan replacement. An older in-flight write
+        // may finish, but a newer scan's snapshot must always be written last.
+        const write = (this._persistWriteTail || Promise.resolve()).then(() => {
+            if (this.scanResult !== scan) return
+            return ptk_storage.setItem(this.storageKey, cloned)
+        })
+        this._persistWriteTail = write.catch(() => {})
+        return write
     }
 
     _schedulePersistScanResult() {
         if (this._persistTimer) return
-        this._persistTimer = setTimeout(() => {
+        const scan = this.scanResult
+        const timer = setTimeout(() => {
+            if (this._persistTimer !== timer) return
             this._persistTimer = null
+            if (this.scanResult !== scan) return
             // Debounce storage writes to reduce MV2 overhead.
-            this.persistScanResult()
+            this.persistScanResult(scan)
         }, this._persistDebounceMs)
+        this._persistTimer = timer
     }
 
     _flushPersistScanResult() {
@@ -1733,7 +1771,8 @@ export class ptk_iast {
         }
     }
 
-    _getPublicScanResult() {
+    _getPublicScanResult({ refreshAnalysis = true } = {}) {
+        if (refreshAnalysis) this._refreshDirtyScanAnalysis(this.scanResult)
         const scanId = this.scanResult?.scanId || this.currentScanId
         const exported = scanId ? scanResultStore.exportScanResult(scanId) : this.scanResult
         const clone = this._cloneForStorage(exported, { dropTabId: true })
@@ -3032,6 +3071,7 @@ export class ptk_iast {
         const scanId = this.scanResult?.scanId || this.currentScanId || null
         if (!scanId) return null
         try {
+            this._refreshDirtyScanAnalysis(this.scanResult)
             const payload = buildExportScanResult(scanId, {
                 target: message?.target || "download",
                 includeSecrets: message?.includeSecrets === true,
@@ -3120,6 +3160,7 @@ export class ptk_iast {
             return { success: false, json: { message: "No API key found" } }
         }
         let scanId = this.scanResult?.scanId || this.currentScanId || null
+        this._refreshDirtyScanAnalysis(this.scanResult)
         let exportedScan = scanId ? scanResultStore.exportScanResult(scanId) : this.scanResult
         if (!Array.isArray(exportedScan?.findings) || !exportedScan.findings.length) {
             const stored = await ptk_storage.getItem(this.storageKey) || {}
@@ -3486,11 +3527,25 @@ export class ptk_iast {
             try {
                 if (await this._isRetiredSettledIastFrame(tabId, frameId)) return
                 if (this.scanResult !== admittedScan) return
-                const reply = await browser.tabs.sendMessage(tabId, {
-                    channel: "ptk_background_iast2content", type: "stop iast result"
-                }, { frameId })
+                const message = { channel: "ptk_background_iast2content", type: "stop iast result" }
+                const target = options.terminalDocumentId ? { documentId: options.terminalDocumentId } : { frameId }
+                let reply
+                if (options.terminalDocumentId && frameId !== 0) return
+                if (options.terminalDocumentId) {
+                    const timeout = Math.max(0, Math.min(5000, options.terminalTimeoutMs || 5000))
+                    const timeoutMarker = Symbol('iast_terminal_receipt_timeout')
+                    let timer
+                    try {
+                        reply = await Promise.race([browser.tabs.sendMessage(tabId, message, target),
+                            new Promise(resolve => { timer = setTimeout(() => resolve(timeoutMarker), timeout) })])
+                    } finally { clearTimeout(timer) }
+                    if (reply === timeoutMarker) {
+                        if (this.scanResult === admittedScan) this.recordIastCompletenessGap('terminal_receipt_timeout', 0)
+                        return
+                    }
+                } else reply = await browser.tabs.sendMessage(tabId, message, target)
                 if (this.scanResult !== admittedScan) return
-                if (!this._recordIastTerminalReply(tabId, reply, frameId)) {
+                if (!this._recordIastTerminalReply(tabId, reply, frameId, options.terminalDocumentId)) {
                     this.recordIastCompletenessGap('terminal_receipt_missing', 0)
                 }
             } catch (_) {
@@ -3542,6 +3597,7 @@ export class ptk_iast {
             if (stored) stored.finishedAt = finished
             this.scanResult.finishedAt = finished
         }
+        this._markScanAnalysisDirty(admittedScan)
         await this._flushPersistScanResult()
         if (this.scanResult === admittedScan) this.broadcastScanUpdate()
         if (captureError) throw captureError
@@ -3648,9 +3704,7 @@ export class ptk_iast {
                     sample: aggregation.sample
                 })
                 const runtimeEventChanged = this._syncRuntimeEventForFinding(existing)
-                if (runtimeEventChanged) {
-                    scanResultStore._applyAnalysisSafe(this.scanResult, { force: true })
-                }
+                this._markScanAnalysisDirty()
                 this._upsertPageFromFinding(existing)
                 this.updateScanResult()
                 this.broadcastScanDelta(existing)
@@ -3674,9 +3728,7 @@ export class ptk_iast {
             this._iastFindingAggregateIndex.set(aggregation.aggregateKey, prepared.finding)
         }
         const runtimeEventChanged = this._syncRuntimeEventForFinding(prepared.finding)
-        if (runtimeEventChanged) {
-            scanResultStore._applyAnalysisSafe(this.scanResult, { force: true })
-        }
+        this._markScanAnalysisDirty()
         this._upsertPageFromFinding(prepared.finding)
         this.updateScanResult()
         this.broadcastScanDelta(prepared.finding)
@@ -3731,7 +3783,7 @@ export class ptk_iast {
         if (!event.eventKey) return
         const changed = this._upsertRuntimeEvent(event)
         if (!changed) return
-        scanResultStore._applyAnalysisSafe(this.scanResult, { force: true })
+        this._markScanAnalysisDirty()
         this.updateScanResult()
         this.broadcastScanUpdate()
     }
@@ -4492,14 +4544,24 @@ export class ptk_iast {
     }
 
     broadcastScanUpdate() {
+        if (this._skipIastPopupBroadcast === undefined) {
+            let popup = null
+            try {
+                const manifest = browser.runtime.getManifest?.()
+                popup = manifest?.action?.default_popup || manifest?.browser_action?.default_popup || null
+            } catch (_) { /* Preserve existing broadcast when the package cannot be identified. */ }
+            this._skipIastPopupBroadcast = popup === 'ptk/automation/popup.html'
+        }
+        if (this._skipIastPopupBroadcast) return
         try {
+            const scanResult = this._getPublicScanResult({ refreshAnalysis: false })
             browser.runtime.sendMessage({
                 channel: "ptk_background_iast2popup",
                 type: "scan_update",
-                scanResult: this._getPublicScanResult(),
+                scanResult,
                 isScanRunning: this.isScanRunning,
                 rulepackSelection: this.isScanRunning
-                    ? buildIastRulepackSelectionFromScan(this._getPublicScanResult())
+                    ? buildIastRulepackSelectionFromScan(scanResult)
                     : getIastPortalSelection(),
                 policyState: getIastPortalPolicyState()
             }).catch(() => { })

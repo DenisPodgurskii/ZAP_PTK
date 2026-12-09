@@ -1,3 +1,5 @@
+import { dastQueuePathTemplate, dastQueueRequestType } from './dastQueueOutcome.js'
+
 function defaultSleep(ms = 0) {
     return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -30,6 +32,8 @@ export class DastCaptureAdapter {
         this.requestStore = requestStore
         this.getState = getState
         this.isTrackedTab = typeof isTrackedTab === "function" ? isTrackedTab : null
+        // Optional local diagnostic sink; unset in Full and Auto.
+        this.queueOutcomeObserver = null
 
         this.onRemoved = this.onRemoved.bind(this)
         this.onCompleted = this.onCompleted.bind(this)
@@ -84,6 +88,14 @@ export class DastCaptureAdapter {
             lastObservedRequestDroppedAt: this.lastObservedRequestDroppedAt || null,
             lastObservedRequestErrorAt: this.lastObservedRequestErrorAt || null
         }
+    }
+
+    _emitQueueOutcome(response, stage, reason) {
+        if (typeof this.queueOutcomeObserver !== 'function') return
+        try {
+            this.queueOutcomeObserver({ path: dastQueuePathTemplate(response?.url || response?.ui_url),
+                type: dastQueueRequestType(response), stage, reason })
+        } catch (_) { }
     }
 
     _markCaptureProgressChanged() {
@@ -150,6 +162,7 @@ export class DastCaptureAdapter {
         const existing = this._observedRequestStates.get(key)
         if (existing?.queued === true) {
             this.observedRequestsDeduplicated += 1
+            this._emitQueueOutcome(response, 'coalesced', 'already_forwarded')
             return Promise.resolve(false)
         }
         if (existing?.pending === true) {
@@ -157,6 +170,7 @@ export class DastCaptureAdapter {
             existing.latestMaxAttempts = Math.max(Number(existing.latestMaxAttempts || 0), Number(maxAttempts || 1))
             existing.retryRequested = true
             this.observedRequestsDeduplicated += 1
+            this._emitQueueOutcome(response, 'coalesced', 'capture_pending')
             return existing.promise || Promise.resolve(false)
         }
 
@@ -847,6 +861,7 @@ export class DastCaptureAdapter {
                     } catch (_) { }
                 }
                 if (this._isPtkGeneratedRequest(rawRequest, response?.url || response?.ui_url || "")) {
+                    this._emitQueueOutcome(response, 'refused', 'ptk_generated')
                     return false
                 }
                 const capturedRequest = {
@@ -857,6 +872,7 @@ export class DastCaptureAdapter {
                     requestBody: details?.requestBody || null
                 }
                 if (this._isPtkGeneratedCapturedRequest(capturedRequest)) {
+                    this._emitQueueOutcome(response, 'refused', 'ptk_generated')
                     return false
                 }
                 const withCookieBackfill = await this._backfillJwtCookieHeader(rawRequest, capturedRequest)
@@ -877,7 +893,7 @@ export class DastCaptureAdapter {
                         method: response?.method || null,
                         statusCode: response?.statusCode || null
                     })
-                    if (bodyReadiness.dropIfFinal) return false
+                    if (bodyReadiness.dropIfFinal) { this._emitQueueOutcome(response, 'refused', 'body_unavailable'); return false }
                 }
                 if ((!hasPerRequestHeaders || richness < 60) && attempt < attempts - 1) {
                     await this.sleep(75 * (attempt + 1))
@@ -885,7 +901,7 @@ export class DastCaptureAdapter {
                 }
                 rawRequest = this._normalizeRawRequestLine(rawRequest, response)
                 const firstLine = String(rawRequest || "").split(/\r?\n/)[0] || ""
-                if (!/^[A-Z]+\s+https?:\/\//.test(firstLine)) return false
+                if (!/^[A-Z]+\s+https?:\/\//.test(firstLine)) { this._emitQueueOutcome(response, 'refused', 'invalid_raw_request'); return false }
                 const uiUrl = this._extractUiUrlFromRaw(rawRequest, response.ui_url || response.url)
                 await this.engine?.enqueue?.({
                     raw: rawRequest,
@@ -897,6 +913,7 @@ export class DastCaptureAdapter {
                 }, Object.assign({}, response, {
                     ui_url: uiUrl || response.ui_url || response.url
                 }))
+                this._emitQueueOutcome(response, 'forwarded', 'native_called')
                 return true
             } catch (_) {
                 if (attempt < attempts - 1) {
@@ -904,6 +921,7 @@ export class DastCaptureAdapter {
                 }
             }
         }
+        this._emitQueueOutcome(response, 'refused', 'capture_unavailable')
         return false
     }
 

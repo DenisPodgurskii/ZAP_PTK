@@ -29,6 +29,7 @@ import { LocalDastBrowserOperations } from "./runtime/browserOperations.js"
 import { toRequestBuilderProgressMessage } from "./runtime/oneTimeDisplay.js"
 import { isDastResponseAllowed } from "./services/dastAdmission.js"
 import { dastSimpleFingerprint, dastAuthCarrierClass, dastAuthAwareFingerprint } from "./services/dastDedupe.js"
+import { dastQueuePathTemplate, dastQueueRequestType } from "./services/dastQueueOutcome.js"
 
 const DEFAULT_SCAN_STRATEGY = 'SMART'
 const DEFAULT_DAST_REQUEST_TIMEOUT_MS = 15000
@@ -477,6 +478,16 @@ export class dastEngine {
         this._detachOastCallbackProbe()
         this.isRunning = false
         this.inProgress = false
+        const requestedAttackLimit = this.settings?.maxAttackRequests
+        if (requestedAttackLimit !== undefined && (!Number.isSafeInteger(requestedAttackLimit) || requestedAttackLimit < 1 || requestedAttackLimit > 1000)) {
+            throw new Error('invalid_dast_attack_request_limit')
+        }
+        this._boundedAttackRequests = requestedAttackLimit === undefined ? null : {
+            limit: requestedAttackLimit, admitted: 0, skipped: 0, reason: null,
+            origin: String(this.settings?.attackOrigin || ''),
+            operationShareLimit: requestedAttackLimit < 16 ? requestedAttackLimit : Math.ceil(requestedAttackLimit / 4),
+            operations: new Map(), overflow: { admitted: 0, skipped: 0 }
+        }
         this.tokens = this.maxRequestsPerSecond
         this.lastRefill = Date.now()
         this.tokenRefillInterval = 1000
@@ -503,6 +514,8 @@ export class dastEngine {
         this._browserNavHarnessRegistered = false
         this._browserWorkflowHarnessRegistered = false
         this._fingerprintMeta = new Map()
+        this._queueDiagnosticByPayload = new WeakMap()
+        this._queueDiagnosticSequence = 0
         this._recordedRequestDedupeKeys = new Set()
         this._requestRecordByDedupeKey = new Map()
         this._htmlDiscoverySeededUrls = new Set()
@@ -2304,7 +2317,7 @@ export class dastEngine {
         if (this._isShutdownRequested()) return false
         if (this.settings?.zapManaged !== true) {
             this._requestQueue.enqueue(payload)
-            return
+            return true
         }
 
         const priority = this._scoreZapManagedQueuedRequest(payload, response)
@@ -2314,7 +2327,7 @@ export class dastEngine {
         const buffer = this._requestQueue?._buffer
         if (!Array.isArray(buffer)) {
             this._requestQueue.enqueue(payload)
-            return
+            return true
         }
 
         const head = this._requestQueue._head || 0
@@ -2331,6 +2344,31 @@ export class dastEngine {
 
         buffer.splice(insertAt, 0, payload)
         this._requestQueue._size += 1
+        return true
+    }
+
+    _queueDiagnostic(response, stage, reason, payload = null) {
+        if (this.settings?.queueOutcomeDiagnostics !== true || !this.scanResult) return null
+        const records = this.scanResult.queueDiagnostics ||= []
+        let record = payload && this._queueDiagnosticByPayload?.get(payload)
+        if (!record) {
+            if (records.length >= 32) {
+                this.scanResult.queueDiagnosticsOverflow = (this.scanResult.queueDiagnosticsOverflow || 0) + 1
+                return null
+            }
+            record = {
+                id: `op-${++this._queueDiagnosticSequence}`,
+                path: dastQueuePathTemplate(response?.url || response?.ui_url || payload?.url || payload?.ui_url),
+                type: dastQueueRequestType(response || payload),
+                stage, reason
+            }
+            records.push(record)
+        } else {
+            record.stage = stage
+            record.reason = reason
+        }
+        if (payload && this._queueDiagnosticByPayload) this._queueDiagnosticByPayload.set(payload, record)
+        return record
     }
 
     _capturedOriginalSatisfiesRequirements(capturedResponse, modules = []) {
@@ -2758,8 +2796,8 @@ export class dastEngine {
     }
 
     enqueue(rawRequest, response) {
-        if (this._isShutdownRequested()) return
-        if (!this.isAllowed(response)) return
+        if (this._isShutdownRequested()) { this._queueDiagnostic(response, 'refused', 'shutdown'); return }
+        if (!this.isAllowed(response)) { this._queueDiagnostic(response, 'refused', 'not_allowed'); return }
 
         const raw = typeof rawRequest === 'object' ? rawRequest.raw : rawRequest
         const fpHint = typeof rawRequest === 'object' ? rawRequest.fingerprint : null
@@ -2770,7 +2808,7 @@ export class dastEngine {
             ? fpHint
             : dastAuthAwareFingerprint(canonicalFingerprint || secondaryFingerprint, rawRequest, response)
 
-        if (!dedupeKey) return
+        if (!dedupeKey) { this._queueDiagnostic(response, 'refused', 'no_fingerprint'); return }
         if (!this._fingerprintMeta) this._fingerprintMeta = new Map()
         const quality = this._requestBaselineQualityScore(rawRequest, response)
         const existing = this._fingerprintMeta.get(dedupeKey)
@@ -2787,10 +2825,12 @@ export class dastEngine {
                 nextExisting.count = (nextExisting.count || 0) + 1
                 nextExisting.upgradedAfterRecord = (nextExisting.upgradedAfterRecord || 0) + 1
                 this._fingerprintMeta.set(dedupeKey, nextExisting)
-                this._enqueueRequestPayload(payload, response)
+                this._queueDiagnostic(response, 'queued', 'record_upgrade', payload)
+                if (!this._enqueueRequestPayload(payload, response)) this._queueDiagnostic(response, 'refused', 'shutdown', payload)
                 return
             }
             this._recordDroppedDuplicateRequest(dedupeKey, existing, quality)
+            this._queueDiagnostic(response, 'deduplicated', 'recorded')
             return
         }
         if (!existing) {
@@ -2799,7 +2839,8 @@ export class dastEngine {
                 count: 1,
                 upgraded: 0
             })
-            this._enqueueRequestPayload(payload, response)
+            this._queueDiagnostic(response, 'queued', 'new_request', payload)
+            if (!this._enqueueRequestPayload(payload, response)) this._queueDiagnostic(response, 'refused', 'shutdown', payload)
             return
         }
         if (quality > (existing.quality + qualityDelta)) {
@@ -2808,14 +2849,17 @@ export class dastEngine {
             existing.upgraded = (existing.upgraded || 0) + 1
             if (this._replacePendingQueuedRequest(dedupeKey, payload)) {
                 this._fingerprintMeta.set(dedupeKey, existing)
+                this._queueDiagnostic(response, 'queued', 'pending_replaced', payload)
                 return
             }
             this._fingerprintMeta.set(dedupeKey, existing)
-            this._enqueueRequestPayload(payload, response)
+            this._queueDiagnostic(response, 'queued', 'quality_upgrade', payload)
+            if (!this._enqueueRequestPayload(payload, response)) this._queueDiagnostic(response, 'refused', 'shutdown', payload)
             return
         }
         existing.count = (existing.count || 0) + 1
         this._fingerprintMeta.set(dedupeKey, existing)
+        this._queueDiagnostic(response, 'deduplicated', 'pending')
     }
 
 
@@ -3142,6 +3186,15 @@ export class dastEngine {
         }
         if (!Object.prototype.hasOwnProperty.call(settings || {}, 'htmlLinkDiscoveryBudget')) {
             nextSettings.htmlLinkDiscoveryBudget = DEFAULT_HTML_LINK_DISCOVERY_BUDGET
+        }
+        // The bounded admission grant belongs to exactly one run. Never let a
+        // later ordinary Full/Auto start inherit a previous AI request limit.
+        if (!Object.prototype.hasOwnProperty.call(settings || {}, 'maxAttackRequests')) {
+            delete nextSettings.maxAttackRequests
+            delete nextSettings.attackOrigin
+        }
+        if (!Object.prototype.hasOwnProperty.call(settings || {}, 'queueOutcomeDiagnostics')) {
+            delete nextSettings.queueOutcomeDiagnostics
         }
         this.settings = nextSettings
         this.requestTimeoutMs = this._resolveTimeoutMs(
@@ -4330,6 +4383,24 @@ export class dastEngine {
                 return null
             }
 
+            // A bounded AI run only admits ordinary HTTP attack tasks. The
+            // other transports can dispatch browser navigations, WebSockets or
+            // H2 work outside the HTTP request admission point below.
+            if (this._boundedAttackRequests && (task.type === 'spa' || (task.type === 'active' && (
+                this._moduleRuntimeMode(task.module) === 'browser_nav' ||
+                this._moduleRuntimeMode(task.module) === 'browser_workflow' ||
+                this._taskAttackRuntimeConfig(task, 'race') ||
+                this._isWebSocketAttackTask(task) ||
+                this._shouldUseSmugglingH2Transport(task, task.payload) ||
+                this._isMultiIdentityAttackTask(task)
+            )))) {
+                this._boundedAttackRequests.skipped += 1
+                this._appendTaskRuntimeEvent(task, context, {
+                    type: 'dast_attack_skipped', phase: 'preflight', reason: 'bounded_http_transport_only'
+                })
+                return null
+            }
+
             const moduleId = task.moduleId || task.module?.id || null
             const executedByModule = context?.executedByModule || null
             const contextDescriptor = this._buildRequestContext(task, context)
@@ -4722,6 +4793,7 @@ export class dastEngine {
         return {
             planned,
             executed,
+            ...(this._boundedAttackRequests ? { attackRequestBudget: this._boundedAttackBudgetSnapshot() } : {}),
             skippedDueToStrategy: Number(this.scanStats?.skippedDueToStrategy || 0),
             remaining,
             nonExecuted,
@@ -5367,10 +5439,12 @@ export class dastEngine {
             dedupeKey: plan?.raw?.__dedupeKey || plan?.fingerprint || null,
             allowRecordedUpgrade: plan?.raw?.__upgradeRecordedRequest === true
         })
+        const boundedOperation = this._boundedOperationForRequest(plan.original?.request)
         this._appendRuntimeEvent({
             type: 'dast_request_recorded',
             phase: 'plan_enqueue',
             requestId: plan.requestRecord?.id || null,
+            ...(boundedOperation ? { boundedOperationId: boundedOperation.id } : {}),
             method: plan.requestRecord?.original?.request?.method || plan?.original?.request?.method || null,
             url: plan.requestRecord?.original?.request?.url || plan?.original?.request?.url || null,
             pendingTasks: plan.pending
@@ -8710,16 +8784,21 @@ export class dastEngine {
                 continue
             }
             const raw = this._requestQueue.dequeue()
+            this._queueDiagnostic(null, 'dequeued', 'planning', raw)
             try {
                 const plan = await this.buildAttackPlan(raw)
                 if (plan) {
+                    this._queueDiagnostic(null, 'planned', 'plan_created', raw)
                     this._enqueuePlan(plan)
+                } else {
+                    this._queueDiagnostic(null, 'unplanned', 'no_plan', raw)
                 }
                 if (!this._requestQueue.size()) {
                     this._drainPendingHtmlDiscoveryQueue()
                 }
                 if (!this.isRunning) break
             } catch (err) {
+                this._queueDiagnostic(null, 'unplanned', 'plan_error', raw)
                 console.warn('Failed to build attack plan', err)
             }
         }
@@ -9618,6 +9697,7 @@ export class dastEngine {
     async activeAttack(schema) {
         if (this._isShutdownRequested()) return null
         try {
+            if (!this._admitBoundedAttackRequest(schema)) return null
             let request = typeof this.requestFactory === "function"
                 ? this.requestFactory()
                 : new ptk_request()
@@ -9661,6 +9741,7 @@ export class dastEngine {
             if (!isSmugglingH1 && typeof schema.opts.transport_retry_delay_ms === 'undefined') {
                 schema.opts.transport_retry_delay_ms = 75
             }
+            if (this._boundedAttackRequests) this._setBoundedRequestTransportOptions(schema.opts)
             schema.opts.log_fingerprint = true
             const requestTimeoutMs = this._resolveRequestTimeoutMs(
                 schema?.opts?.requestTimeoutMs,
@@ -9679,6 +9760,7 @@ export class dastEngine {
     async executeOriginal(schema) {
         if (this._isShutdownRequested()) return null
         let _schema = JSON.parse(JSON.stringify(schema))
+        if (!this._admitBoundedAttackRequest(_schema)) return null
         let request = typeof this.requestFactory === "function"
             ? this.requestFactory()
             : new ptk_request()
@@ -9708,6 +9790,7 @@ export class dastEngine {
         if (typeof _schema.opts.transport_retry_delay_ms === 'undefined') {
             _schema.opts.transport_retry_delay_ms = 75
         }
+        if (this._boundedAttackRequests) this._setBoundedRequestTransportOptions(_schema.opts)
         const requestTimeoutMs = this._resolveRequestTimeoutMs(
             _schema?.opts?.requestTimeoutMs,
             this.originalRequestTimeoutMs || this.requestTimeoutMs
@@ -9717,6 +9800,87 @@ export class dastEngine {
         }
         request.isolatedRedirectSession = this._shouldUseIsolatedHttpReplay(_schema)
         return Promise.resolve(request.sendRequest(_schema))
+    }
+
+    _setBoundedRequestTransportOptions(options) {
+        // One native sendRequest must make at most one network attempt. The
+        // admission count is reserved synchronously before the asynchronous
+        // transport starts, so concurrent workers cannot overshoot.
+        options.follow_redirect = false
+        options.retry_on_transport_failure = false
+        options.transport_retry_count = 0
+    }
+
+    _boundedOperationForRequest(request = {}) {
+        const budget = this._boundedAttackRequests
+        if (!budget) return null
+        request ||= {}
+        // Group attempted request shapes using method, path and parameter names;
+        // values and attack payloads never enter the operation key or receipt.
+        // The public receipt carries only an opaque per-run reference and method;
+        // URL paths, query values and credentials stay in native local evidence.
+        const method = String(request.method || 'GET').toUpperCase().slice(0, 12)
+        let operationKey = `${method}|invalid-url`
+        try {
+            const url = new URL(request.url || '')
+            operationKey = `${method}|${url.origin}|${url.pathname}|${[...url.searchParams.keys()].sort().join('&')}`
+        } catch (_) { /* reject below */ }
+        let operation = budget.operations.get(operationKey)
+        if (!operation && budget.operations.size < 128) {
+            operation = { id: `op-${budget.operations.size + 1}`, method, admitted: 0, skipped: 0, reasons: {} }
+            budget.operations.set(operationKey, operation)
+        }
+        return operation
+    }
+
+    _boundedAttackBudgetSnapshot() {
+        const budget = this._boundedAttackRequests
+        if (!budget) return null
+        return {
+            limit: budget.limit, admitted: budget.admitted, skipped: budget.skipped, reason: budget.reason,
+            operationShareLimit: budget.operationShareLimit,
+            operations: [...budget.operations.values()].map(({ id, method, admitted, skipped, reasons }) =>
+                ({ id, method, admitted, skipped, reasons: { ...reasons } })),
+            overflow: { ...budget.overflow }
+        }
+    }
+
+    _admitBoundedAttackRequest(schema) {
+        const budget = this._boundedAttackRequests
+        if (!budget) return true
+        const operation = this._boundedOperationForRequest(schema?.request)
+        let origin = ''
+        try { origin = new URL(schema?.request?.url || '').origin } catch (_) { /* reject below */ }
+        const record = (admitted, reason = null) => {
+            const target = operation || budget.overflow
+            target[admitted ? 'admitted' : 'skipped'] += 1
+            if (reason && operation) operation.reasons[reason] = (operation.reasons[reason] || 0) + 1
+            if (!admitted) { budget.skipped += 1; budget.reason = reason }
+            this._appendRuntimeEvent?.({
+                type: 'dast_bounded_request_admission', phase: 'request_dispatch',
+                boundedOperationId: operation?.id || null,
+                method: operation?.method || null, admitted, reason
+            })
+        }
+        const unsupportedTransport = !!String(schema?.opts?.transport_mode || '').trim()
+        if (!origin || origin !== budget.origin || unsupportedTransport) {
+            record(false, unsupportedTransport ? 'unsupported_transport' : 'outside_attack_origin')
+            return false
+        }
+        if (budget.admitted >= budget.limit) {
+            record(false, 'attack_request_limit_reached')
+            return false
+        }
+        // A small reviewed grant must leave room for later request families.
+        // At 1,000 attempts this share is 250, above the known smoke per-operation
+        // demand; the total ceiling remains authoritative in every case.
+        if (operation && operation.admitted >= budget.operationShareLimit) {
+            record(false, 'operation_share_reached')
+            return false
+        }
+        budget.admitted += 1
+        record(true)
+        return true
     }
 
     _isTemplateTechniqueTask(task) {
