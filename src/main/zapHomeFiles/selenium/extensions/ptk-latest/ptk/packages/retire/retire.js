@@ -4,7 +4,7 @@
  */
 
 const exports = {};
-exports.version = '5.4.2';
+exports.version = '6.1.2';
 
 function isDefined(o) {
   return typeof o !== 'undefined';
@@ -72,6 +72,20 @@ function splitAndMatchAll(tokenizer) {
   };
 }
 
+// Bundlers put content hashes where a version would be (svelte-890f984e77ad.js).
+// A dotless run of 7 or more hex characters is treated as a hash, not a version.
+function looksLikeHash(version) {
+  return /^[0-9a-f]{7,}$/.test(version.replace(/(\.|-)min$/, ''));
+}
+
+function withoutHashes(matcher) {
+  return function (regex, data) {
+    return matcher(regex, data).filter(function (version) {
+      return !looksLikeHash(version);
+    });
+  };
+}
+
 function scanhash(hash, repo) {
   for (var component in repo) {
     var hashes = repo[component].extractors.hashes;
@@ -116,6 +130,9 @@ function check(results, repo) {
         if (vulns[i].cwe) {
           vulnerability.cwe = vulns[i].cwe;
         }
+        if (vulns[i].details) {
+          vulnerability.details = vulns[i].details;
+        }
         result.vulnerabilities = result.vulnerabilities || [];
         result.vulnerabilities.push(vulnerability);
       }
@@ -125,8 +142,8 @@ function check(results, repo) {
 }
 
 function isAtOrAbove(version1, version2) {
-  var v1 = version1.split(/[\.\-]/g);
-  var v2 = version2.split(/[\.\-]/g);
+  var v1 = version1.split(/[\.\-+]/g);
+  var v2 = version2.split(/[\.\-+]/g);
   var l = v1.length > v2.length ? v1.length : v2.length;
   for (var i = 0; i < l; i++) {
     var v1_c = toComparable(v1[i]);
@@ -169,14 +186,14 @@ exports.isVulnerable = function (results) {
 };
 
 exports.scanUri = function (uri, repo) {
-  var result = scan(uri, 'uri', repo);
+  var result = scan(uri, 'uri', repo, withoutHashes(simpleMatch));
   return check(result, repo);
 };
 
 exports.scanFileName = function (fileName, repo, includeUri = false) {
-  var result = scan(fileName, 'filename', repo, splitAndMatchAll(/[\/\\]/));
+  var result = scan(fileName, 'filename', repo, withoutHashes(splitAndMatchAll(/[\/\\]/)));
   if (includeUri) {
-    result = result.concat(scan(fileName.replace(/\\/g, '/'), 'uri', repo));
+    result = result.concat(scan(fileName.replace(/\\/g, '/'), 'uri', repo, withoutHashes(simpleMatch)));
   }
   return check(result, repo);
 };

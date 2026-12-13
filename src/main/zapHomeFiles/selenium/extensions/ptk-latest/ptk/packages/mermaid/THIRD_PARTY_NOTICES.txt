@@ -861,7 +861,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-===== dompurify@3.4.17 (node_modules/dompurify) =====
+===== dompurify@3.5.1 (node_modules/dompurify) =====
 
 --- LICENSE ---
 
@@ -1768,7 +1768,7 @@ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 
 
-===== katex@0.16.47 (node_modules/katex) =====
+===== katex@0.18.2 (node_modules/katex) =====
 
 --- LICENSE ---
 The MIT License (MIT)
