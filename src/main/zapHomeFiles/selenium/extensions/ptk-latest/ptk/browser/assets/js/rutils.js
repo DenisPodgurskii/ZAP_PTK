@@ -1573,6 +1573,7 @@ export function bindIASTAttack(info, requestId = -1) {
     const { icon, order, attackClass } = getMisc( info )
     const title = meta.ruleName || info?.category || info?.type || evidence?.raw?.type || 'IAST finding'
     const sourceDisplay = buildSourceDisplay(evidence, info)
+    const possibleSource = evidence?.detection?.details?.sourceAttribution === 'possible_equal_value'
     const primaryClassCard =
         evidence?.primaryClass
         || evidence?.raw?.primaryClass
@@ -1637,13 +1638,14 @@ export function bindIASTAttack(info, requestId = -1) {
         <div class="ui message attack_info ${attackClass} iast_attack_card ${requestId}" style="overflow:auto" data-order="${order}" data-severity="${attr(severity)}"${requestAttr}>
             ${renderFindingHeader(icon, confidence)}
             <div class="description">
-                <div>Source: <b><i>${ptk_utils.escapeHtml(observationCard ? 'Observed' : sourceDisplay.label)}</i></b></div>
+                <div>${possibleSource ? 'Possible source' : 'Source'}: <b><i>${ptk_utils.escapeHtml(observationCard && !possibleSource ? 'Observed' : sourceDisplay.label)}</i></b></div>
                 ${''}
                 <div>${ptk_utils.escapeHtml(observationCard || hybridCard ? 'Used In Operation' : 'Sink')}: <b><i>${ptk_utils.escapeHtml(sinkLabel)}</i></b></div>
                 ${sinkDetails.join('')}
                 ${confidenceLine}
                 ${''}
                 ${flowSummary ? `<div>Flow: <b><i>${ptk_utils.escapeHtml(String(flowSummary))}</i></b></div>` : ''}
+                ${possibleSource ? '<div>Value matched at this write; the source-to-sink flow is unverified.</div>' : ''}
                 ${context ? `<div>${context}</div>` : ''}
                 <div>URL: <a href="${safeTarget}" target="_blank" rel="noreferrer">${safeTarget}</a></div>
                 ${''}
@@ -1934,6 +1936,7 @@ export function bindAttackDetails_IAST(info = {}) {
         }
     }
     const sourceDisplay = buildSourceDisplay(evidence, info)
+    const possibleSource = evidence?.detection?.details?.sourceAttribution === 'possible_equal_value'
     const rawSourceLabel = sourceDisplay.label || sourceNode?.label || sourceNode?.key || evidence?.taintSource || info?.source || 'Source unavailable'
     const sourceKindLabel = sourceDisplay.kind ? String(sourceDisplay.kind) : ''
     const isInlineSource = sourceDisplay.kind === 'inline' || sourceDisplay.key?.startsWith('inline:')
@@ -1971,8 +1974,10 @@ export function bindAttackDetails_IAST(info = {}) {
         || null
     const observation = primaryClassValue === 'observation'
     const hybrid = primaryClassValue === 'hybrid'
-    if (observation || hybrid) {
+    if ((observation || hybrid) && !possibleSource) {
         sourceNameEl.innerText = 'Observed'
+    } else if (possibleSource) {
+        sourceNameEl.innerText = `Possible source: ${sourceNameEl.innerText}`
     }
     const observedAt =
         evidence?.observedAt

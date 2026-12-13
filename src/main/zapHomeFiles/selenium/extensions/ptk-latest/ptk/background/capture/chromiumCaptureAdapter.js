@@ -1203,7 +1203,7 @@ export class ChromiumCaptureAdapter {
                         // Synchronous ownership transfer, not a second retained
                         // body copy. The manager rechecks/charges immutable data.
                         this.budget.release(record, 'chunks')
-                        this._emit('body', { ...record, body, text: result.base64Encoded ? undefined : body, base64Encoded: !!result.base64Encoded, complete: true })
+                        this._emit('body', { ...record, body, base64Encoded: !!result.base64Encoded, complete: true })
                         if (!body && record.response?.status === 304 && record.resourceType === 'Script') await this._revalidatedSource(state, record)
                     }
                 } catch { if (state.alive && currentChild()) this._emit('gap', { ...record, complete: false, reason: 'body_read_unavailable' }) }

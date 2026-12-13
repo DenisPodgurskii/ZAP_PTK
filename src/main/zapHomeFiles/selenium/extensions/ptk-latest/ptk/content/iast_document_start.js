@@ -6594,9 +6594,12 @@ function collectIastAmbiguousDomSources(pairs, value, taintEntry) {
             if (!source.sourceId || source.sourceId !== taintEntry?.taint?.sourceId
                 || group.filter(entry => entry.source.sourceId === source.sourceId).length !== 1) return false;
             const grade = classifyIastShadowSource(value, source, taintEntry);
-            // A source ID on a repeated primitive fingerprint cannot prove
-            // which equal value supplied this operation.
-            return (taintEntry.matchType === 'id' && source.acquisition === 'instrumented_read')
+            // A direct object lookup binds this source even when its capture
+            // was not an instrumented read. Require a unique source key across
+            // the whole operation; an inherited fingerprint is still weak.
+            return (taintEntry.matchType === 'id'
+                && grade.effectiveGrade === 'object_identity'
+                && Array.from(byKey.values()).filter(entry => entry.source.sourceId === source.sourceId).length === 1)
                 || (grade.mechanism === 'instrumented_propagation'
                     && grade.effectiveGrade === 'instrumented_propagation');
         });
@@ -6611,6 +6614,38 @@ function collectIastAmbiguousDomSources(pairs, value, taintEntry) {
     }
     ambiguous.sort((a, b) => a.key.localeCompare(b.key) || a.kind.localeCompare(b.kind));
     return { ambiguousKeys, candidates: ambiguous, candidateCount: ambiguous.length };
+}
+
+function canReportPossibleDomRelationship(source, value, sinkId, context, ambiguity, taintEntry, sourceMetadata) {
+    // A bound source wins over other sources that merely contain the same text.
+    if (ambiguity.candidates.some(candidate => candidate.independentlyBound)) return false;
+    if (!isIastDirectHtmlSink(sinkId) || typeof value !== 'string'
+        || typeof (source.raw ?? source.value) !== 'string'
+        || !isUserControlledSource(source)) return false;
+    const observedType = sourceMetadata
+        ? sourceMetadata[source.key]?.observedValueType
+        : getTaintMetaEntry(source.key)?.observedValueType;
+    if (observedType && observedType !== 'string') return false;
+    const related = source.sourceId && source.sourceId === taintEntry?.taint?.sourceId ? taintEntry : null;
+    if (classifyIastShadowSource(value, source, related).valueRelation !== 'complete_value_equality') return false;
+    if (context?.htmlImpact?.reason === 'inert_html_target') return false;
+    // A plain text innerHTML assignment is still a useful potential finding:
+    // the same input can later contain markup. Other HTML sinks need an active
+    // candidate before a value-only relationship is worth publishing.
+    return sinkId === 'dom.innerHTML' || context?.htmlImpact?.status === 'executable_candidate';
+}
+
+function classifyUnboundResponseBooleanHtmlMatch(source, value, sinkId, taintEntry, sourceMetadata) {
+    if (!isIastDirectHtmlSink(sinkId)
+        || !IAST_RESPONSE_SOURCE_KINDS.has(source?.sourceKind || source?.kind)) return null;
+    const observedType = sourceMetadata
+        ? sourceMetadata[source.key]?.observedValueType
+        : getTaintMetaEntry(source.key)?.observedValueType;
+    if (observedType !== 'boolean') return null;
+    const related = source.sourceId && source.sourceId === taintEntry?.taint?.sourceId ? taintEntry : null;
+    const grade = classifyIastShadowSource(value, source, related);
+    return grade.valueRelation === 'lexical_word_boundary'
+        && grade.effectiveGrade === 'lexical_word_boundary' ? grade : null;
 }
 
 const IAST_HTTP_EXFIL_SINKS = new Set([
@@ -6761,10 +6796,27 @@ function qualifyIastSinkObservation(observation) {
     }
     let reported = false;
     let admitted = 0;
+    const unboundBooleanCandidates = new Map();
     for (const pair of pairs) {
         const ruleEntry = pair.ruleEntry;
         const primarySource = pair.source;
-        if (ambiguity.ambiguousKeys.has(primarySource.key)) continue;
+        const possibleDomRelationship = ambiguity.ambiguousKeys.has(primarySource.key)
+            && canReportPossibleDomRelationship(primarySource, value, sinkId, context, ambiguity, taintEntry, sourceMetadata);
+        if (ambiguity.ambiguousKeys.has(primarySource.key) && !possibleDomRelationship) continue;
+        const booleanHtmlGrade = classifyUnboundResponseBooleanHtmlMatch(
+            primarySource, value, sinkId, taintEntry, sourceMetadata);
+        if (booleanHtmlGrade) {
+            if (!unboundBooleanCandidates.has(primarySource.key)) {
+                unboundBooleanCandidates.set(primarySource.key, {
+                    key: primarySource.key,
+                    kind: primarySource.sourceKind || primarySource.kind || 'unknown',
+                    acquisition: primarySource.acquisition || 'existing_other',
+                    evidenceGrade: booleanHtmlGrade.effectiveGrade,
+                    independentlyBound: false
+                });
+            }
+            continue;
+        }
         if (networkUse && (!networkUse.canReport || !networkUse.sensitiveSources.has(primarySource.key))) continue;
         const filteredSources = [primarySource];
         if (typeof primarySource.key !== 'string' || primarySource.key.length > 512) {
@@ -6826,7 +6878,8 @@ function qualifyIastSinkObservation(observation) {
         const sourceKey = primarySource?.key || null;
         const relationTaint = primarySource.sourceId && primarySource.sourceId === taintEntry?.taint?.sourceId ? taintEntry : null;
         const pairMatch = { source: sourceKey, raw: primarySource.raw, allSources: filteredSources };
-        const pairFlow = sourceFlows?.[buildIastSourceBindingKey(primarySource)] || (publication ? [] : buildIastSourceFlow(primarySource, { sinkId, sink: info.sink || sinkId, location, value }));
+        const pairFlow = possibleDomRelationship ? [] : (sourceFlows?.[buildIastSourceBindingKey(primarySource)]
+            || (publication ? [] : buildIastSourceFlow(primarySource, { sinkId, sink: info.sink || sinkId, location, value })));
         const nextContext = Object.assign({}, context, {
             taintedSources: filteredSources,
             sinkArgs,
@@ -6840,6 +6893,15 @@ function qualifyIastSinkObservation(observation) {
             ? sourceRefsFromTaint(relationTaint.taint)
             : sourceRefsFromSubstring(filteredSources);
         applySourceSpecificSignals(nextContext, primarySource, sinkId);
+        if (possibleDomRelationship) {
+            nextContext.primaryClass = IAST_PRIMARY_CLASSES.HYBRID;
+            nextContext.sourceRole = IAST_SOURCE_ROLES.OBSERVED;
+            nextContext.detection = Object.assign({}, nextContext.detection || {}, {
+                details: Object.assign({}, nextContext.detection?.details || {}, {
+                    sourceAttribution: 'possible_equal_value'
+                })
+            });
+        }
         if (networkUse) {
             nextContext.trust = networkUse.trust;
             nextContext.networkPhase = networkUse.phase;
@@ -7032,6 +7094,13 @@ function qualifyIastSinkObservation(observation) {
         if (isSmart && nextContext?.navigationCorrelation?.deferUntilObserved !== true) {
             markCache(IAST_FINDING_DEDUP, dedupKey);
         }
+    }
+    if (unboundBooleanCandidates.size) {
+        const candidates = Array.from(unboundBooleanCandidates.values())
+            .sort((a, b) => a.key.localeCompare(b.key));
+        emitIastOperationSignal({ operation, sinkId, signalFamily: 'client_execution',
+            reason: 'unbound_response_boolean_html_match', candidates,
+            candidateCount: candidates.length, context, action: 'dom_write' });
     }
     emitIastObservationState();
     return reported;
