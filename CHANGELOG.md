@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 ### Added
+- Support structured IAST v2/v3 finding imports and owner-bound publication acknowledgements.
+- Require native browser-capture readiness before PTK-owned Selenium browsers begin scanning.
 - Show the PTK rules in the Global Scan Policy Manager (read-only for now).
 - The PTK rules and their alerts, including the example alerts, are tagged with the ZAP scan policy
   tags (e.g. POLICY_QA_STD), so that tag-based scan policies can select them.
@@ -12,8 +14,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   TOOL_PTK_ZAP_DUP, so that they can be filtered out. These rules do not have the scan policy tags.
 
 ### Changed
+- Bundle Full PTK 10.0.0 for Chromium and Firefox, including its updated DAST payloads and IAST/SAST catalogues.
+- Keep an in-scope active-scan seed for context-only and multiple-start-node targets when the original host process identifies one safely.
 - Depend on commonlib 1.45.0 or later.
 - The PTK active scan rule no longer has the scan policy tags, the PTK rules have their own.
+
+### Fixed
+- Do not close ZAP browsers that are not owned by PTK when the global Selenium hook runs.
+- Serve manual PTK configuration to unowned browsers without starting unattended scans.
 
 ## 0.11.0 - 2026-11-18
 ### Added

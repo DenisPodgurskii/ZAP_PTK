@@ -6,14 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.httpclient.URI;
-import org.apache.commons.httpclient.URIException;
 import org.junit.jupiter.api.Test;
 import org.parosproxy.paros.core.scanner.Alert;
 import org.parosproxy.paros.core.scanner.Category;
-import org.parosproxy.paros.network.HttpMalformedHeaderException;
-import org.parosproxy.paros.network.HttpMessage;
-import org.parosproxy.paros.network.HttpRequestHeader;
+import org.zaproxy.zap.model.Context;
 import org.zaproxy.zap.model.StructuralNode;
+import org.zaproxy.zap.model.Target;
 
 class PtkActiveScanRuleTest {
 
@@ -28,72 +26,89 @@ class PtkActiveScanRuleTest {
         assertEquals(Map.of(), rule.getAlertTags());
     }
 
-    // ---- getFirstStartNodeUrl(List<?>) ----
-
     @Test
-    void getFirstStartNodeUrl_returnsUrlOfFirstNode() throws URIException {
-        StructuralNode node = structuralNodeWithUri(new URI("https://example.com/app/", true));
+    void contextOnlyTargetKeepsItsSectionRoot() {
+        Context context = sectionContext();
         assertEquals(
-                "https://example.com/app/", PtkActiveScanRule.getFirstStartNodeUrl(List.of(node)));
+                "https://example.invalid/dom/",
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(context)),
+                        "https://example.invalid/dom/child/"));
     }
 
     @Test
-    void getFirstStartNodeUrl_usesFirstOfMultipleNodes() throws URIException {
-        StructuralNode first = structuralNodeWithUri(new URI("https://example.com/first/", true));
-        StructuralNode second = structuralNodeWithUri(new URI("https://example.com/second/", true));
+    void explicitChildKeepsItsOwnUrlInsideTheSameContext() throws Exception {
+        String child = "https://example.invalid/dom/child/";
+        Target target = new Target(structuralNodeWithUri(new URI(child, true)));
+        target.setContext(sectionContext());
+        var scope = PtkActiveScanTargets.snapshot(target);
+        assertEquals(child, PtkActiveScanTargets.select(scope, child));
+        assertNull(PtkActiveScanTargets.select(scope, "https://example.invalid/dom/sibling/"));
+    }
+
+    @Test
+    void contextRejectsHostRootUnrelatedPathsAndExclusions() {
+        Context context = sectionContext();
+        context.addExcludeFromContextRegex("https://example.invalid/dom/excluded/.*");
+        var scope = PtkActiveScanTargets.snapshot(new Target(context));
+        for (String url :
+                List.of(
+                        "https://example.invalid/",
+                        "https://example.invalid/dom2/child/",
+                        "https://other.invalid/dom/child/",
+                        "https://example.invalid/dom/excluded/child/",
+                        "https://example.invalid/dom/%2e%2e/sibling/")) {
+            assertNull(PtkActiveScanTargets.select(scope, url), url);
+        }
+    }
+
+    @Test
+    void contextAndMultipleStartNodesSelectOnlyAnOwnedRepresentative() throws Exception {
+        String child = "https://example.invalid/dom/child/";
+        var first = structuralNodeWithUri(new URI(child, true));
+        var second = structuralNodeWithUri(new URI("https://example.invalid/dom/sibling/", true));
+        Context ambiguous = sectionContext();
+        ambiguous.addIncludeInContextRegex("https://example.invalid/other/.*");
+        Context wholeHost = new Context(null, 2);
+        wholeHost.addIncludeInContextRegex("https://example.invalid/.*");
+        assertNull(PtkActiveScanTargets.select(PtkActiveScanTargets.snapshot(new Target()), child));
         assertEquals(
-                "https://example.com/first/",
-                PtkActiveScanRule.getFirstStartNodeUrl(List.of(first, second)));
-    }
-
-    @Test
-    void getFirstStartNodeUrl_returnsNullForEmptyList() {
-        assertNull(PtkActiveScanRule.getFirstStartNodeUrl(List.of()));
-    }
-
-    @Test
-    void getFirstStartNodeUrl_returnsNullForNullList() {
-        assertNull(PtkActiveScanRule.getFirstStartNodeUrl((List<?>) null));
-    }
-
-    @Test
-    void getFirstStartNodeUrl_returnsNullWhenFirstNodeHasNoUri() {
-        assertNull(PtkActiveScanRule.getFirstStartNodeUrl(List.of(structuralNodeWithUri(null))));
-    }
-
-    // ---- resolveClientSpiderStartUrl ----
-
-    @Test
-    void resolveClientSpiderStartUrl_returnsNullWhenBothNull() {
-        assertNull(PtkActiveScanRule.resolveClientSpiderStartUrl(null, null));
-    }
-
-    @Test
-    void resolveClientSpiderStartUrl_fallsBackToBaseMsgWhenHostProcessIsNull() throws Exception {
-        HttpMessage baseMsg = messageForUrl("https://example.com/fallback/");
+                child,
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(ambiguous)), child));
         assertEquals(
-                "https://example.com/fallback/",
-                PtkActiveScanRule.resolveClientSpiderStartUrl(null, baseMsg));
-    }
-
-    // ---- urlFromStructuralNode ----
-
-    @Test
-    void urlFromStructuralNode_returnsNullForNullNode() {
-        assertNull(PtkActiveScanRule.urlFromStructuralNode(null));
-    }
-
-    @Test
-    void urlFromStructuralNode_returnsUriString() throws URIException {
-        URI uri = new URI("https://example.com/path/", true);
+                child,
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(wholeHost)), child));
         assertEquals(
-                "https://example.com/path/",
-                PtkActiveScanRule.urlFromStructuralNode(structuralNodeWithUri(uri)));
+                child,
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(List.of(first, second))), child));
+        assertNull(
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(List.of(first, second))),
+                        "https://example.invalid/other/"));
     }
 
     @Test
-    void urlFromStructuralNode_returnsNullWhenNoUriAvailable() {
-        assertNull(PtkActiveScanRule.urlFromStructuralNode(structuralNodeWithUri(null)));
+    void liveHostWithoutStartEventUsesOnlyAnInScopeRepresentative() {
+        Context context = sectionContext();
+        assertEquals(
+                "https://example.invalid/dom/child/",
+                PtkActiveScanTargets.selectLiveRepresentative(
+                        context, "https://example.invalid/dom/child/"));
+        assertNull(
+                PtkActiveScanTargets.selectLiveRepresentative(
+                        context, "https://other.invalid/dom/child/"));
+        assertNull(
+                PtkActiveScanTargets.selectLiveRepresentative(
+                        context, "https://example.invalid/dom/%2e%2e/child/"));
+    }
+
+    private static Context sectionContext() {
+        Context context = new Context(null, 1);
+        context.addIncludeInContextRegex("https://example.invalid/dom/.*");
+        return context;
     }
 
     private static StructuralNode structuralNodeWithUri(URI uri) {
@@ -163,10 +178,5 @@ class PtkActiveScanRuleTest {
                 return false;
             }
         };
-    }
-
-    private static HttpMessage messageForUrl(String url)
-            throws URIException, HttpMalformedHeaderException {
-        return new HttpMessage(new HttpRequestHeader("GET " + url + " HTTP/1.1"));
     }
 }
