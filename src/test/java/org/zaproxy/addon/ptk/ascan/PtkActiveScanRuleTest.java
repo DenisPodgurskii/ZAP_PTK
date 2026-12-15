@@ -63,7 +63,7 @@ class PtkActiveScanRuleTest {
     }
 
     @Test
-    void ambiguousTargetsNeverFallBackToTheRepresentativePage() throws Exception {
+    void contextAndMultipleStartNodesSelectOnlyAnOwnedRepresentative() throws Exception {
         String child = "https://example.invalid/dom/child/";
         var first = structuralNodeWithUri(new URI(child, true));
         var second = structuralNodeWithUri(new URI("https://example.invalid/dom/sibling/", true));
@@ -71,14 +71,38 @@ class PtkActiveScanRuleTest {
         ambiguous.addIncludeInContextRegex("https://example.invalid/other/.*");
         Context wholeHost = new Context(null, 2);
         wholeHost.addIncludeInContextRegex("https://example.invalid/.*");
-        for (Target target :
-                List.of(
-                        new Target(),
-                        new Target(ambiguous),
-                        new Target(wholeHost),
-                        new Target(List.of(first, second)))) {
-            assertNull(PtkActiveScanTargets.select(PtkActiveScanTargets.snapshot(target), child));
-        }
+        assertNull(PtkActiveScanTargets.select(PtkActiveScanTargets.snapshot(new Target()), child));
+        assertEquals(
+                child,
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(ambiguous)), child));
+        assertEquals(
+                child,
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(wholeHost)), child));
+        assertEquals(
+                child,
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(List.of(first, second))), child));
+        assertNull(
+                PtkActiveScanTargets.select(
+                        PtkActiveScanTargets.snapshot(new Target(List.of(first, second))),
+                        "https://example.invalid/other/"));
+    }
+
+    @Test
+    void liveHostWithoutStartEventUsesOnlyAnInScopeRepresentative() {
+        Context context = sectionContext();
+        assertEquals(
+                "https://example.invalid/dom/child/",
+                PtkActiveScanTargets.selectLiveRepresentative(
+                        context, "https://example.invalid/dom/child/"));
+        assertNull(
+                PtkActiveScanTargets.selectLiveRepresentative(
+                        context, "https://other.invalid/dom/child/"));
+        assertNull(
+                PtkActiveScanTargets.selectLiveRepresentative(
+                        context, "https://example.invalid/dom/%2e%2e/child/"));
     }
 
     private static Context sectionContext() {

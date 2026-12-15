@@ -1731,11 +1731,32 @@ public class ExtensionPtk extends ExtensionAdaptor
         String phase =
                 readiness.awaitBrowserPhase(
                         route, zapid, PtkBrowserCaptureReadiness.CONFIG_NATIVE_BIND_TIMEOUT_MS);
-        if (phase == null) return null;
+        if (phase == null) {
+            // A normal ZAP browser has no PTK native owner. A conflicting bound owner
+            // still fails closed; an unbound browser keeps its original manual context.
+            return !route.isBlank()
+                            && zapid != null
+                            && !zapid.isBlank()
+                            && readiness.browserRoute(zapid).isBlank()
+                    ? original
+                    : null;
+        }
         return new ClientCallBackImplementor.ClientCallBackContext(
                 EngineRunLocation.ACTIVE_SCAN_RULE.name().equals(phase)
                         ? HttpSender.ACTIVE_SCANNER_INITIATOR
                         : HttpSender.SPIDER_INITIATOR);
+    }
+
+    static boolean requireBrowserCaptureOwner(
+            WebDriver driver, PtkBrowserCaptureReadiness readiness, String zapid, String phase) {
+        if (zapid == null || zapid.isBlank()) return false;
+        String route = readiness.browserRoute(zapid);
+        if (route.isBlank()) return false;
+        if (!readiness.isBrowserOwner(route, zapid, phase)) {
+            driver.quit();
+            throw new IllegalStateException("browser_capture_hook_context_invalid");
+        }
+        return true;
     }
 
     static Set<String> browserCaptureArmedCapabilities(Object value) {
@@ -1967,6 +1988,19 @@ public class ExtensionPtk extends ExtensionAdaptor
             response = new LinkedHashMap<>();
         }
         response.putAll(seedConfig);
+        return GSON.toJson(response);
+    }
+
+    static String manualConfigJson(String configJson) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> response = GSON.fromJson(configJson, Map.class);
+        if (response == null) response = new LinkedHashMap<>();
+        response.put("mode", "manual");
+        // Manual exploration must not seed unattended Client Spider work.
+        response.remove("zapHistorySeedUrls");
+        response.remove("zapHistorySeedCount");
+        response.remove("zapHistorySeedMaxUrls");
+        response.remove("zapHistorySeedScope");
         return GSON.toJson(response);
     }
 
@@ -4720,11 +4754,15 @@ public class ExtensionPtk extends ExtensionAdaptor
                     LOGGER.debug("PTK_BROWSER_CAPTURE phase=config_native_context_pending");
                     return "";
                 }
-                rememberBrowserId(zapid, browserid);
+                boolean manualUnowned =
+                        needsNativeOwner && browserCaptureReadiness.browserRoute(zapid).isBlank();
+                if (!manualUnowned) rememberBrowserId(zapid, browserid);
                 boolean zapAutomationEnabled =
-                        getParam().isAutomatedScanningEnabled()
-                                || (cbContext.initiator() == HttpSender.ACTIVE_SCANNER_INITIATOR
-                                        && getParam().isActiveScanRuleEnabled());
+                        !manualUnowned
+                                && (getParam().isAutomatedScanningEnabled()
+                                        || (cbContext.initiator()
+                                                        == HttpSender.ACTIVE_SCANNER_INITIATOR
+                                                && getParam().isActiveScanRuleEnabled()));
                 rememberConfigMode(zapid, zapAutomationEnabled);
                 markCallbackStart(zapid);
                 logBrowserEvidence(zapid, browserid, "config_callback", null, null);
@@ -4743,12 +4781,15 @@ public class ExtensionPtk extends ExtensionAdaptor
                 // treat a config without rules as manual mode and never start.
                 boolean supportsStartPending =
                         Boolean.TRUE.equals(getBooleanField(requestData, "supportsStartPending"));
-                boolean startPending = supportsStartPending && startGate.isPending(zapid);
+                boolean startPending =
+                        !manualUnowned && supportsStartPending && startGate.isPending(zapid);
                 // While pending no rules are returned, so there is nothing PTK could start with
                 String configJson =
                         startPending
                                 ? buildStartPendingJson()
-                                : getConfigJsonForRequest(requestData, cbContext);
+                                : manualUnowned
+                                        ? manualConfigJson(getCachedConfigJson(cbContext))
+                                        : getConfigJsonForRequest(requestData, cbContext);
                 logStartGatePolls(zapid, startPending);
                 if (contractCallbackLogged.add(zapid + ":start_gate")) {
                     LOGGER.info(
@@ -5380,15 +5421,10 @@ public class ExtensionPtk extends ExtensionAdaptor
             String zapid = getZapIdForWebDriver(driver);
             // Authentication's browser-ready notification releases the config gate.
             // Waiting here first would prevent that notification from occurring.
+            if (!requireBrowserCaptureOwner(
+                    driver, browserCaptureReadiness, zapid, location.name())) return;
             if (startGate.isPending(zapid)) return;
             String route = browserCaptureReadiness.browserRoute(zapid);
-            if (zapid == null
-                    || zapid.isBlank()
-                    || route.isBlank()
-                    || !browserCaptureReadiness.isBrowserOwner(route, zapid, location.name())) {
-                driver.quit();
-                throw new IllegalStateException("browser_capture_hook_context_invalid");
-            }
             boolean ready = false;
             try {
                 ready =

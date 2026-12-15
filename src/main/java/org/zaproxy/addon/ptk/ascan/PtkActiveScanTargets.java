@@ -1,6 +1,8 @@
 package org.zaproxy.addon.ptk.ascan;
 
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -58,13 +60,18 @@ public final class PtkActiveScanTargets implements EventConsumer, SessionChanged
         // The controller publishes scan.started while it holds the scan-list lock.
         // Snapshot the live scans before looking up the metadata from that event.
         String result = null;
+        int owners = 0;
         for (ActiveScan scan : activeScan.getActiveScans()) {
             Entry entry = targets.get(scan.getScanId());
-            if (entry == null || entry.owner() != scan || !scan.getHostProcesses().contains(host)) {
+            if (!scan.getHostProcesses().contains(host)) {
                 continue;
             }
-            if (result != null || entry.target().context() != host.getContext()) return null;
-            result = select(entry.target(), representativeUrl);
+            if (++owners != 1 || entry != null && entry.owner() != scan) return null;
+            if (entry != null && entry.target().context() != host.getContext()) return null;
+            result =
+                    entry == null
+                            ? selectLiveRepresentative(host.getContext(), representativeUrl)
+                            : select(entry.target(), representativeUrl);
             if (result == null || !scan.isInScope(result) || !scan.isInScope(representativeUrl)) {
                 return null;
             }
@@ -76,32 +83,57 @@ public final class PtkActiveScanTargets implements EventConsumer, SessionChanged
         Context context = target.getContext();
         var nodes = target.getStartNodes();
         if (nodes != null) {
-            String explicit = nodes.size() == 1 ? nodeUrl(nodes.get(0)) : null;
-            return new Scope(context, explicit);
+            List<String> starts = new ArrayList<>();
+            for (StructuralNode node : nodes) {
+                String url = nodeUrl(node);
+                if (httpUri(url) == null) return new Scope(context, null, List.of(), true);
+                starts.add(url);
+            }
+            String explicit = starts.size() == 1 ? starts.get(0) : null;
+            return new Scope(context, explicit, List.copyOf(starts), true);
         }
-        if (context == null) return new Scope(null, null);
+        if (context == null) return new Scope(null, null, List.of(), false);
 
         var includes = context.getIncludeInContextRegexs();
-        if (includes.size() != 1) return new Scope(context, null);
+        if (includes.size() != 1) return new Scope(context, null, List.of(), false);
         String include = includes.get(0);
-        if (!include.endsWith(".*")) return new Scope(context, null);
+        if (!include.endsWith(".*")) return new Scope(context, null, List.of(), false);
         String prefix = include.substring(0, include.length() - 2);
         URI root = LITERAL_DIRECTORY.matcher(prefix).matches() ? httpUri(prefix) : null;
-        if (root == null || "/".equals(root.getRawPath())) return new Scope(context, null);
-        return new Scope(context, prefix);
+        if (root == null || "/".equals(root.getRawPath()))
+            return new Scope(context, null, List.of(), false);
+        return new Scope(context, prefix, List.of(), false);
     }
 
     static String select(Scope scope, String representativeUrl) {
-        URI start = httpUri(scope.startUrl());
         URI page = httpUri(representativeUrl);
-        if (start == null || page == null || !contains(start, page)) return null;
+        if (page == null) return null;
         Context context = scope.context();
-        if (context != null
-                && (!context.isInContext(scope.startUrl())
-                        || !context.isInContext(representativeUrl))) {
-            return null;
+        if (context != null && !context.isInContext(representativeUrl)) return null;
+        if (scope.explicitTarget() && scope.startUrls().isEmpty()) return null;
+        if (!scope.startUrls().isEmpty()) {
+            String selected = null;
+            for (String candidate : scope.startUrls()) {
+                URI start = httpUri(candidate);
+                if (start == null || !contains(start, page)) continue;
+                if (context != null && !context.isInContext(candidate)) continue;
+                if (selected != null) return null;
+                selected = candidate;
+            }
+            return selected;
         }
-        return scope.startUrl();
+        URI start = httpUri(scope.startUrl());
+        if (start != null
+                && contains(start, page)
+                && (context == null || context.isInContext(scope.startUrl()))) {
+            return scope.startUrl();
+        }
+        return !scope.explicitTarget() && context != null ? representativeUrl : null;
+    }
+
+    static String selectLiveRepresentative(Context context, String representativeUrl) {
+        if (httpUri(representativeUrl) == null) return null;
+        return context == null || context.isInContext(representativeUrl) ? representativeUrl : null;
     }
 
     private static URI httpUri(String url) {
@@ -172,7 +204,8 @@ public final class PtkActiveScanTargets implements EventConsumer, SessionChanged
     @Override
     public void sessionModeChanged(Control.Mode mode) {}
 
-    record Scope(Context context, String startUrl) {}
+    record Scope(
+            Context context, String startUrl, List<String> startUrls, boolean explicitTarget) {}
 
     private record Entry(ActiveScan owner, Scope target) {}
 }

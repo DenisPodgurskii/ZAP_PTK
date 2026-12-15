@@ -4,17 +4,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.openqa.selenium.WebDriver;
 import org.parosproxy.paros.network.HttpSender;
 import org.zaproxy.addon.client.ClientCallBackImplementor.ClientCallBackContext;
 import org.zaproxy.zap.extension.selenium.Browser;
@@ -82,7 +86,14 @@ class ExtensionPtkSeleniumConfigTest {
     }
 
     @Test
-    void unknownManagedConfigTimesOutWithoutProducingManualContext() throws Exception {
+    void unboundConfigKeepsManualContextAfterNativeOwnerWait() throws Exception {
+        assertNull(
+                ExtensionPtk.browserCaptureConfigContext(
+                        new PtkBrowserCaptureReadiness(),
+                        "https://zap/zapCallBackUrl/owned/ptk/config",
+                        null,
+                        new ClientCallBackContext(-1),
+                        true));
         var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
             var pending =
@@ -94,10 +105,56 @@ class ExtensionPtkSeleniumConfigTest {
                                             "unknown",
                                             new ClientCallBackContext(-1),
                                             true));
-            assertNull(pending.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(-1, pending.get(3, java.util.concurrent.TimeUnit.SECONDS).initiator());
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void unownedBrowserIsNeverQuitWhileWrongPhaseOwnedBrowserFailsClosed() {
+        var quits = new AtomicInteger();
+        WebDriver driver =
+                (WebDriver)
+                        Proxy.newProxyInstance(
+                                WebDriver.class.getClassLoader(),
+                                new Class<?>[] {WebDriver.class},
+                                (proxy, method, args) -> {
+                                    if (method.getName().equals("quit")) quits.incrementAndGet();
+                                    return null;
+                                });
+        var registry = new PtkBrowserCaptureReadiness();
+        assertFalse(
+                ExtensionPtk.requireBrowserCaptureOwner(driver, registry, null, "CLIENT_SPIDER"));
+        assertFalse(
+                ExtensionPtk.requireBrowserCaptureOwner(
+                        driver, registry, "unbound", "CLIENT_SPIDER"));
+        assertEquals(0, quits.get());
+        String route = "/zapCallBackUrl/owned/ptk/browser-capture";
+        assertTrue(registry.bindBrowser(route, "owned", "firefox", "CLIENT_SPIDER"));
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        ExtensionPtk.requireBrowserCaptureOwner(
+                                driver, registry, "owned", "ACTIVE_SCAN_RULE"));
+        assertEquals(1, quits.get());
+        assertTrue(
+                ExtensionPtk.requireBrowserCaptureOwner(
+                        driver, registry, "owned", "CLIENT_SPIDER"));
+        assertEquals(1, quits.get());
+    }
+
+    @Test
+    void manualConfigRetainsRulesWithoutStartingAutomatedHistorySeeding() {
+        String response =
+                ExtensionPtk.manualConfigJson(
+                        "{\"mode\":\"auto\",\"sast\":{\"modules\":[]},"
+                                + "\"zapHistorySeedUrls\":[\"https://example.invalid/\"],"
+                                + "\"zapHistorySeedCount\":1}");
+        assertTrue(response.contains("\"mode\":\"manual\""));
+        assertTrue(response.contains("\"sast\""));
+        assertFalse(response.contains("zapHistorySeedUrls"));
+        assertFalse(response.contains("zapHistorySeedCount"));
     }
 
     @Test

@@ -122,6 +122,8 @@ public class PtkActiveScanRule extends AbstractHostPlugin {
                         : null;
         String url = extPtk.resolveActiveScanStartUrl(hostProcess, baseUrl);
         if (url == null) {
+            LOGGER.warn(
+                    "PTK active scan rule skipped: no unique in-scope start URL for this host process");
             skipScan(hostProcess, "fail.badurl");
             return;
         }
