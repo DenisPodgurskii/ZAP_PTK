@@ -3,7 +3,7 @@ import CryptoES from '../../packages/crypto-es/index.js'
 export const IAST_OBSERVATION_LIMITS = Object.freeze({ records: 4096, recordBytes: 64 * 1024, scanBytes: 32 * 1024 * 1024 })
 const GRADES = new Set(['substring', 'lexical_word_boundary', 'canonical_url_equality', 'primitive_fingerprint_equality', 'complete_value_equality', 'instrumented_propagation', 'object_identity'])
 const RELATIONS = new Set([...GRADES, 'unavailable'])
-const ACQUISITIONS = new Set(['instrumented_read', 'instrumented_write', 'initial_snapshot', 'sink_storage_snapshot', 'existing_other'])
+const ACQUISITIONS = new Set(['instrumented_read', 'instrumented_write', 'initial_snapshot', 'sink_storage_snapshot', 'callsite_entailed_read', 'existing_other'])
 const CONTROLS = new Set(['observed', 'inferred', 'unknown', 'not_applicable'])
 const identityStates = new WeakMap()
 const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : null
@@ -24,7 +24,8 @@ export function sanitizeIastObservation(value) {
     const inheritedGrade = value.inheritedGrade == null ? null : enumValue(value.inheritedGrade, GRADES, 'invalid_iast_inherited_grade')
     const valueRelation = enumValue(value.valueRelation, RELATIONS, 'invalid_iast_value_relation')
     const attackerControl = enumValue(value.attackerControl, CONTROLS, 'invalid_iast_control')
-    if (value.gradeAuthority !== 'page_observed_untrusted') fail('invalid_iast_grade_authority')
+    const callsiteProof = acquisition === 'callsite_entailed_read'
+    if (value.gradeAuthority !== (callsiteProof ? 'native_body_callsite_binding' : 'page_observed_untrusted')) fail('invalid_iast_grade_authority')
     const controlReason = string(value.controlReason, 160)
     if (!controlReason) fail('invalid_iast_control_reason')
     const source = object(value.sourceBinding)
@@ -63,11 +64,28 @@ export function sanitizeIastObservation(value) {
     const propagation = value.propagation == null ? null : object(value.propagation)
     if (value.propagation != null && (!propagation || !string(propagation.operation, 128) || !GRADES.has(propagation.inheritedGrade))) fail('invalid_iast_propagation')
     if (acquisition === 'sink_storage_snapshot' && (attackerControl === 'observed' || evidenceGrade === 'object_identity' || evidenceGrade === 'instrumented_propagation' || propagation)) fail('invalid_iast_inferred_provenance')
+    const rawProof = value.readProof == null ? null : object(value.readProof)
+    let readProof = null
+    if (callsiteProof) {
+        if (kind !== 'source_relationship' || !['localStorage', 'sessionStorage'].includes(sourceBinding?.kind)
+            || sourceBinding.key.split(':')[0] !== sourceBinding.kind || site.kind !== 'code'
+            || site.operation !== 'code.eval' || attackerControl !== 'unknown'
+            || evidenceGrade !== 'complete_value_equality' || valueRelation !== 'complete_value_equality'
+            || propagation || !rawProof || rawProof.kind !== 'straight_line_classic'
+            || !/^[a-f0-9]{64}$/.test(rawProof.bodySha256 || '')
+            || integer(rawProof.readLine, 1) === null || integer(rawProof.readColumn, 1) === null
+            || integer(rawProof.sinkLine, 1) !== site.line || integer(rawProof.sinkColumn, 1) !== site.column
+            || rawProof.readLine >= rawProof.sinkLine) fail('invalid_iast_read_proof')
+        readProof = { kind: rawProof.kind, bodySha256: rawProof.bodySha256,
+            readLine: rawProof.readLine, readColumn: rawProof.readColumn,
+            sinkLine: rawProof.sinkLine, sinkColumn: rawProof.sinkColumn }
+    } else if (rawProof) fail('invalid_iast_read_proof')
     return {
         schemaVersion: 2, identityVersion: 2, kind, operationId, acquisition, evidenceGrade, inheritedGrade, valueRelation,
-        gradeAuthority: 'page_observed_untrusted', attackerControl, controlReason,
+        gradeAuthority: value.gradeAuthority, attackerControl, controlReason,
         propagation: propagation ? { operation: propagation.operation, inheritedGrade: propagation.inheritedGrade } : null,
-        site, completeness: { status: completeness.status, reasons }, sourceBinding
+        site, completeness: { status: completeness.status, reasons }, sourceBinding,
+        ...(readProof ? { readProof } : {})
     }
 }
 

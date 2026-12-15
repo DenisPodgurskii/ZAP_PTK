@@ -257,6 +257,25 @@ export class ptk_rattacker {
 
     async _handleDastPrivilegedOperation(operation = {}) {
         if (operation.type === "request_send") {
+            const budget = this._boundedPrivilegedRequests
+            if (budget) {
+                const id = String(operation.operationId || '')
+                let origin = ''
+                try { origin = new URL(operation.schema?.request?.url || '').origin } catch (_) { /* reject below */ }
+                if (!id || budget.operationIds.has(id) || origin !== budget.origin ||
+                    String(operation.schema?.opts?.transport_mode || '').trim() || budget.admitted >= budget.limit) {
+                    budget.skipped += 1
+                    return null
+                }
+                // Reserve before awaiting the transport. An uncertain RPC
+                // outcome with the same ID must never replay an active probe.
+                budget.operationIds.add(id)
+                budget.admitted += 1
+                operation.schema.opts ||= {}
+                operation.schema.opts.follow_redirect = false
+                operation.schema.opts.retry_on_transport_failure = false
+                operation.schema.opts.transport_retry_count = 0
+            }
             const request = new ptk_request()
             applyDastRequestTransportFlags(request, operation.transport)
             return request.sendRequest(operation.schema)
@@ -302,6 +321,14 @@ export class ptk_rattacker {
         const state = this.sessionCoordinator?.getState?.()
         if (!state) return false
         const settings = status.executorState?.settings || this.engine.settings || {}
+        if (Number.isSafeInteger(settings.maxAttackRequests)) {
+            // A restarted background has no proof of the pre-restart dispatch
+            // IDs. Close the admission gate rather than renewing the budget.
+            this._boundedPrivilegedRequests = {
+                limit: settings.maxAttackRequests, admitted: settings.maxAttackRequests,
+                skipped: 0, operationIds: new Set(), origin: String(settings.attackOrigin || '')
+            }
+        }
         const controllerState = status.executorState?.controllerState || this.engine.controllerState || {}
         state.sentAllAttacksCompleted = false
         state.acceptIncomingRequests = controllerState.acceptIncomingRequests !== false
@@ -2055,7 +2082,20 @@ export class ptk_rattacker {
         // cannot inherit a portal policy snapshot from a previous scan.
         effectiveSettings.rulepack = effectiveSettings.rulepack || null
         effectiveSettings._cypressControllerAdmission = getCypressControllerAdmission()
-        const started = await this.sessionCoordinator.runBackgroundScan(tabId, host, domains, effectiveSettings)
+        this._boundedPrivilegedRequests = Number.isSafeInteger(effectiveSettings.maxAttackRequests) ? {
+            limit: effectiveSettings.maxAttackRequests, admitted: 0, skipped: 0,
+            operationIds: new Set(), origin: String(effectiveSettings.attackOrigin || '')
+        } : null
+        let started
+        try {
+            started = await this.sessionCoordinator.runBackgroundScan(tabId, host, domains, effectiveSettings)
+        } catch (error) {
+            if (this._boundedPrivilegedRequests)
+                this._boundedPrivilegedRequests.admitted = this._boundedPrivilegedRequests.limit
+            throw error
+        }
+        if (!started && this._boundedPrivilegedRequests)
+            this._boundedPrivilegedRequests.admitted = this._boundedPrivilegedRequests.limit
         if (started) {
             this._captureRunSettings = effectiveSettings
             try {
@@ -2080,6 +2120,8 @@ export class ptk_rattacker {
         try {
             scanResult = await this.sessionCoordinator.stopBackgroundScan(options)
         } finally {
+            if (this._boundedPrivilegedRequests)
+                this._boundedPrivilegedRequests.admitted = this._boundedPrivilegedRequests.limit
             await this._releaseAllBrowserCapture()
             worker.ptk_app?.proxy?.endScanHistory?.()
         }

@@ -80,6 +80,21 @@ export class BrowserCaptureManager {
         this.headers = new Map()
         adapter.setEventSink(event => this._event(event))
         adapter.setAdmission((record, capability) => this._admit(record, capability))
+        adapter.setSourceReadGrant?.(record => {
+            const normalized = { ...record, epoch: this.epoch }
+            const pending = this.store.records.get(captureIdentity(normalized))
+            const owners = this._eligible(normalized, 'sources', true)
+                .filter(owner => pending?.refs.has(owner.id)).map(owner => ({ owner, revision: owner.revision }))
+            const current = () => owners.filter(({ owner, revision }) => this._valid(owner) && !owner.frozen
+                && owner.revision === revision && this._allowedSource(owner, normalized) && this._selected(owner, normalized, 'sources'))
+            if (!owners.length) return null
+            return { isCurrent: () => current().length > 0,
+                reportGap: () => this._gap(current().map(({ owner }) => owner), 'revalidated_source_unavailable', normalized),
+                reserve: source => {
+                    const active = current()
+                    return active.length > 0 && this._captureBudget(() => this.store.reserve({ ...source, epoch: this.epoch }, active.map(({ owner }) => owner.id)), source.tabId).ok
+                } }
+        })
         adapter.setBudgetHooks?.({
             retain: (record, kind, additionalBytes) => {
                 const normalized = { ...record, epoch: this.epoch }
@@ -1125,7 +1140,8 @@ export class BrowserCaptureManager {
             || !owner.capabilities.has('network') || !identity
             || identity.captureId !== owner.id || identity.tabId !== owner.tabId
             || identity.documentId !== owner.preparedDocument
-            || typeof identity.frameId !== 'string' || !identity.frameId) return false
+            || !(typeof identity.frameId === 'string' && identity.frameId
+                || typeof this.adapter.getVerifiedRootFrame === 'function' && identity.frameId === 0)) return false
         const key = JSON.stringify(['', identity.frameId])
         const frame = owner.target.frames.get(key)
         if (owner.target.primaryFrame !== key || !frame || frame.nativeDocument !== true
@@ -1165,19 +1181,26 @@ export class BrowserCaptureManager {
         // second root in the event cache. Select only the frame named by the
         // authoritative native root ID, loader and URL instead.
         const before = this._visitDocuments(owner).filter(frame => !frame.sessionId)
-        if (!before.length || typeof this.adapter.send !== 'function') return null
+        const firefoxRoot = typeof this.adapter.getVerifiedRootFrame === 'function'
+        if (!before.length || (!firefoxRoot && typeof this.adapter.send !== 'function')) return null
         const revision = owner.revision
-        let tree
-        try { tree = await this.adapter.send(owner.tabId, 'Page.getFrameTree', {}) }
+        let frame
+        try {
+            if (firefoxRoot) frame = await this.adapter.getVerifiedRootFrame(owner.tabId)
+            else frame = (await this.adapter.send(owner.tabId, 'Page.getFrameTree', {}))?.frameTree?.frame
+        }
         catch (_) { return null }
         if (!this._valid(owner) || owner.revision !== revision || owner.frozen) return null
-        const frame = tree?.frameTree?.frame
-        if (typeof frame?.id !== 'string' || !frame.id
-            || typeof frame.loaderId !== 'string' || !frame.loaderId
-            || typeof frame.url !== 'string' || !frame.url) return null
-        const old = before.filter(candidate => candidate.frameId === frame.id)
+        if (firefoxRoot ? frame?.tabId !== owner.tabId || frame?.frameId !== 0
+            || typeof frame?.documentId !== 'string' || !frame.documentId
+            : typeof frame?.id !== 'string' || !frame.id
+            || typeof frame?.loaderId !== 'string' || !frame.loaderId) return null
+        if (typeof frame.url !== 'string' || !frame.url) return null
+        const frameId = firefoxRoot ? frame.frameId : frame.id
+        const documentId = firefoxRoot ? frame.documentId : frame.loaderId
+        const old = before.filter(candidate => candidate.frameId === frameId)
         const current = this._visitDocuments(owner).filter(candidate =>
-            !candidate.sessionId && candidate.frameId === frame.id)
+            !candidate.sessionId && candidate.frameId === frameId)
         if (old.length !== 1 || current.length !== 1
             // A newly committed native document may replace the cached root
             // while CDP answers. That is a new current root, not proof that
@@ -1187,7 +1210,7 @@ export class BrowserCaptureManager {
                 && ['captureId', 'tabId', 'frameId', 'sessionGeneration',
                     'navigationGeneration', 'streamGeneration', 'url'].some(key =>
                     old[0][key] !== current[0][key]))
-            || current[0].documentId !== frame.loaderId
+            || current[0].documentId !== documentId
             || !sameDocumentUrl(current[0].url, frame.url)) return null
         return current[0]
     }

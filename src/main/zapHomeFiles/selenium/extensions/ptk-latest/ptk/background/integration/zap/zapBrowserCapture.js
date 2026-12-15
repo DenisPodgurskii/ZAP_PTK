@@ -36,6 +36,21 @@ export class ZapBrowserCapture {
             && snapshot?.ready === true && snapshot.active === true
     }
 
+    // A SAST-only Client visit uses the already claimed source lease. Its
+    // named scan is checked separately by the automation owner snapshot.
+    hasActiveSourceOwner({ zapid, browserid, tabId, scanId } = {}) {
+        const state = this.state
+        const snapshot = state?.lease?.getSnapshot?.()
+        return state?.phase === 'active' && !state.stopping
+            && state.zapid === zapid && state.browserid === browserid
+            && state.tabId === tabId && state.capabilities.includes('sources')
+            && typeof scanId === 'string' && !!scanId
+            && state.claimedScanId === scanId
+            && state.lease?.ownerId === state.ownerId
+            && snapshot?.ready === true && snapshot.active === true
+            && snapshot.prepared === false
+    }
+
     getCurrentRootDocument({ zapid, browserid, nativeFrameId = null } = {}) {
         const state = this.state
         const metadataOnlyPrepared = state?.phase === 'prepared' && !state.capabilities.includes('sources')
@@ -213,11 +228,15 @@ export class ZapBrowserCapture {
     // before navigation; the new lease skips the current document and may
     // bind one new document on the assigned target's origin.
     async rearmPreparedMetadataVisit({ zapid, browserid, tabId, targetUrl,
+        engines = ['DAST'],
         isCurrent = () => true, isVisitCurrent = isCurrent } = {}) {
         const state = this.state
         let url
         try { url = new URL(targetUrl) } catch (_) { return false }
         if (!['http:', 'https:'].includes(url.protocol) || url.href !== targetUrl
+            || !Array.isArray(engines) || engines.length < 1 || engines.length > 2
+            || new Set(engines).size !== engines.length
+            || engines.some(engine => engine !== 'DAST' && engine !== 'IAST')
             || !state || state.phase !== 'prepared' || state.stopping
             || state.zapid !== zapid || state.browserid !== browserid
             || state.tabId !== tabId || state.capabilities.length !== 1
@@ -226,7 +245,7 @@ export class ZapBrowserCapture {
         await this.stop()
         if (!isCurrent() || this.state) return false
         try {
-            await this.prepare({ tabId, zapid, version: VERSION, engines: ['DAST'],
+            await this.prepare({ tabId, zapid, version: VERSION, engines,
                 preparedTargetUrl: targetUrl, preparedTargetMatch: 'origin',
                 skipExistingDocument: true })
         } catch (_) { return false }
@@ -237,7 +256,7 @@ export class ZapBrowserCapture {
             await this.stop()
             return false
         }
-        // A DAST-only Client crawl can outlive the ordinary 60-second
+        // A metadata-only Client crawl can outlive the ordinary 60-second
         // unclaimed-preparation timeout. Keep this exact prepared lease only
         // while its named running session remains current; the periodic check
         // still releases an abandoned or stopped visit within one interval.
@@ -312,9 +331,11 @@ export class ZapBrowserCapture {
             }
             if (engines.includes('SAST')) {
                 state.revokeAdoption = this.sast.adoptBrowserCaptureLease({ tabId, zapid, lease,
-                    onClaim: () => {
+                    onClaim: ({ scanId } = {}) => {
                         if (this.state !== state || state.stopping || state.phase !== 'prepared') return false
+                        if (typeof scanId !== 'string' || !scanId) return false
                         clearTimeout(state.expiry)
+                        state.claimedScanId = scanId
                         state.phase = 'active'
                         return true
                     },

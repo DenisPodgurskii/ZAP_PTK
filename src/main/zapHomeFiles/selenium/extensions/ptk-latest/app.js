@@ -310,13 +310,22 @@ export class ptk_app {
             }
 
             if (message?.type === "close_session_status") {
-                return this.ready.then(() => {
+                return this.ready.then(async () => {
                     const snapshot = this.automation?.getZapSessionControlSnapshot?.(
                         message.sessionId,
                         message.zapid
                     )
                     return {
                         ...(snapshot || { ok: false, error: 'zap_session_not_found' }),
+                        publisherDrained: snapshot?.ok === true
+                            && snapshot.sessionId === message.sessionId
+                            && snapshot.closeRequestId === message.closeRequestId
+                            && snapshot.closeRequestAck === true
+                            ? await this.automation?.zap?.getClosePublisherDrainReceipt?.({
+                                sessionId: message.sessionId,
+                                zapid: message.zapid,
+                                closeRequestId: message.closeRequestId
+                            }) === true : false,
                         trustedRunner: 'ptk-zap-control-v1',
                         requestId: message.requestId
                     }

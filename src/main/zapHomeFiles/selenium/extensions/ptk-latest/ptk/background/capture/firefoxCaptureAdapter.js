@@ -94,6 +94,21 @@ export class FirefoxCaptureAdapter {
         }
     }
     send() { return Promise.reject(new Error('capture_command_unsupported')) }
+    async getVerifiedRootFrame(tabId) {
+        const state = this.tabs.get(tabId)
+        if (!state || typeof this.browser.webNavigation?.getFrame !== 'function') return null
+        // This native browser query is independent of the onCommitted cache.
+        // It grants no generic command or source access to the capture owner.
+        const frame = await this.browser.webNavigation.getFrame({ tabId, frameId: 0 })
+        if (this.tabs.get(tabId) !== state || !frame || frame.errorOccurred
+            || frame.frameLifecycle && frame.frameLifecycle !== 'active'
+            || frame.documentLifecycle && frame.documentLifecycle !== 'active'
+            || frame.tabId !== tabId || frame.frameId !== 0 || frame.parentFrameId !== -1
+            || typeof frame.documentId !== 'string' || !frame.documentId
+            || typeof frame.url !== 'string' || !frame.url
+            || metadataSize(frame) > METADATA_BYTES) return null
+        return { tabId, frameId: 0, documentId: frame.documentId, url: frame.url }
+    }
     setSastState(tabId, config) {
         const state = this.tabs.get(tabId)
         if (!state) return Promise.resolve(false)

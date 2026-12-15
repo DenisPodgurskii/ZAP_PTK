@@ -60,6 +60,8 @@ export class RemoteDastEngineFacade {
         this._cleanupObservationCancelled = false
         this._progressFlight = null
         this._progressOwnerEpoch = {}
+        this._verifiedIdleOwner = null
+        this._verifiedIdleCursor = null
         controller?.onEngineMessage?.((message, cursor) => this._queueEngineMessage(message, cursor))
     }
 
@@ -165,6 +167,7 @@ export class RemoteDastEngineFacade {
     }
 
     async enqueue(rawRequest, response) {
+        this._invalidateVerifiedIdle()
         const result = await this.client.request(DAST_RUNTIME_MESSAGE.CAPTURE, {
             sessionId: this.sessionId,
             executorGeneration: this.executorGeneration,
@@ -232,12 +235,28 @@ export class RemoteDastEngineFacade {
         return this.refreshProgress()
     }
     getProgressSnapshot() {
-        return { ...this.progress, ...(this.progressDrains > 0 ? { isIdle: false } : {}) }
+        const inactive = !this.sessionId || this.terminalState === 'released'
+        return { ...this.progress, isIdle: this.progress?.isIdle === true
+            && (inactive || this._isVerifiedIdle()) }
     }
     _resetProgressFlight() {
         this._progressOwnerEpoch = {}
         this._progressFlight = null
         this.progressDrains = 0
+        this._verifiedIdleOwner = null
+        this._verifiedIdleCursor = null
+    }
+    _invalidateVerifiedIdle() {
+        this._verifiedIdleOwner = null
+        this._verifiedIdleCursor = null
+        if (this.progress?.isIdle === true) this.progress = { ...this.progress, isIdle: false }
+    }
+    _isVerifiedIdle() {
+        return this._verifiedIdleOwner && this._isProgressOwnerCurrent(this._verifiedIdleOwner)
+            && this.progress?.isIdle === true && !this._progressFlight && this.progressDrains === 0
+            && Number.isFinite(this._verifiedIdleCursor)
+            && this.publicationCursor >= this._verifiedIdleCursor
+            && this.appliedEventCursor <= this.publicationCursor
     }
     _progressOwner() {
         return { epoch: this._progressOwnerEpoch, client: this.client, port: this.client?.port,
@@ -267,12 +286,14 @@ export class RemoteDastEngineFacade {
         // boundary must not create another native read behind its RELEASE.
         if (!this.sessionId || !this.executorGeneration
             || ["stopping", "stopped", "released"].includes(this.terminalState)) return this.getProgressSnapshot()
+        if (this._isVerifiedIdle()) return this.getProgressSnapshot()
         if (this._progressFlight && this._isProgressOwnerCurrent(this._progressFlight.owner)) {
             return this._progressFlight.promise
         }
         const flight = { owner: this._progressOwner(), promise: null }
         this._progressFlight = flight
         this.progressDrains = 0
+        this._invalidateVerifiedIdle()
         flight.promise = Promise.resolve().then(async () => {
             this._assertProgressOwner(flight.owner)
             const response = await this._callResponse("getProgressSnapshot")
@@ -280,6 +301,11 @@ export class RemoteDastEngineFacade {
             const progress = response?.result
             if (!progress || typeof progress !== "object") {
                 throw new Error("dast_runtime_progress_unavailable")
+            }
+            const eventCursor = Number.isFinite(response?.eventCursor) ? response.eventCursor : null
+            if (progress.isIdle === true && eventCursor === null) {
+                this.progress = { ...this._clone(progress), isIdle: false }
+                return this.getProgressSnapshot()
             }
             if (progress.isIdle === true || Number.isFinite(response?.eventCursor)) {
                 this.progress = { ...this._clone(progress), isIdle: false }
@@ -304,10 +330,15 @@ export class RemoteDastEngineFacade {
             // Older queued progress events must not overwrite this newer
             // authoritative observation while its watermark is being drained.
             this.progress = this._clone(progress)
+            if (progress.isIdle === true && eventCursor !== null
+                && this.publicationCursor >= eventCursor) {
+                this._verifiedIdleOwner = flight.owner
+                this._verifiedIdleCursor = eventCursor
+            }
             return this.getProgressSnapshot()
         }).finally(() => {
             if (this._progressFlight === flight) this._progressFlight = null
-        })
+        }).then(() => this.getProgressSnapshot())
         return flight.promise
     }
     async getPerformanceTelemetry({ refresh = true } = {}) {
@@ -557,6 +588,7 @@ export class RemoteDastEngineFacade {
     isAllowed(response = {}) { return isDastResponseAllowed(response, this) }
     _queueEngineMessage(message = {}, cursor = null, { expectedOwner = null } = {}) {
         this._assertProgressOwner(expectedOwner)
+        this._invalidateVerifiedIdle()
         const normalizedCursor = Number(cursor)
         this.eventApplyChain = this.eventApplyChain.then(async () => {
             this._assertProgressOwner(expectedOwner)

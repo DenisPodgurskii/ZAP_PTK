@@ -8,7 +8,6 @@ import { sastCollectionLooksComplete } from './sast/sast_progress.js'
 import { applyScanAnalysis } from './analysis/scanAnalysisEngine.js'
 import { scanResultStore } from './scanResultStore.js'
 import { stripPrivateDastAnalysisMetadata } from './dast/services/dastAnalysisService.js'
-import { installZapOwnedMainBootstrap } from './integration/zap/zapMainBootstrap.js'
 
 // Mirrors the add-on close-contract PTK stop budget. This is a drain budget
 // for current engine work, not permission to start new work during close.
@@ -698,16 +697,23 @@ class EngineAdapter {
                     timeoutMs: Math.max(250, Math.floor(effectiveTimeoutMs * 0.8))
                 })
             }
+            const scanId = session?.scanIds?.SAST
+            const stopOutcome = scanId && sast.scanResult?.scanId === scanId ? {} : null
             const stopPromise = sast.stopBackgroundScan({
-                skipPostStopAnalysis: stopOptions.skipPostStopAnalysis
+                skipPostStopAnalysis: stopOptions.skipPostStopAnalysis,
+                ...(stopOutcome ? { dashboardStopOutcome: stopOutcome } : {})
             })
             const stopped = await Promise.race([
                 Promise.resolve(stopPromise).then(() => true),
                 sleep(effectiveTimeoutMs).then(() => false)
             ])
             const drained = stopped && collectionDrained !== false
+            const partial = drained && stopOutcome?.status === 'partial' && sast.isScanRunning === false
+                && this.automationModule.sessions.get(sessionId) === session
+                && this.app.sast === sast && session.scanIds?.SAST === scanId && sast.scanResult?.scanId === scanId
             return Object.assign(this._extractStats(sast.scanResult), {
-                completionStatus: drained ? 'completed' : 'engine_incomplete',
+                completionStatus: partial ? 'partial' : drained && stopOutcome?.status !== 'failed'
+                    ? 'completed' : 'engine_incomplete',
                 drained
             })
         },
@@ -869,7 +875,17 @@ export class ptk_automation {
         const parentTabId = Number(details?.parentTabId)
         if (!session || !Number.isInteger(tabId) || !Number.isInteger(parentTabId)) return { ok: false, reason: 'invalid_ptk_child_tab' }
         if (Number(session.tabId) !== parentTabId) return { ok: false, reason: 'parent_tab_mismatch' }
-        const record = {
+        const phase = details?.phase === 'prepared' ? 'prepared' : 'ready'
+        if (phase === 'prepared' && (!['starting', 'running'].includes(session.status)
+            || !this._sessionUrlInScope(session, details?.url))) {
+            return { ok: false, reason: 'child_scope_or_session_unavailable' }
+        }
+        const key = this._ptkChildTabKey(sessionId, tabId)
+        const prior = this.ptkChildTabRecords.get(key)
+        if (prior && (prior.parentTabId !== parentTabId || prior.url !== details?.url)) {
+            return { ok: false, reason: 'child_owner_changed' }
+        }
+        const record = prior || {
             sessionId,
             tabId,
             parentTabId,
@@ -877,15 +893,17 @@ export class ptk_automation {
             url: typeof details?.url === 'string' ? details.url : null,
             sourceEngine: String(details?.sourceEngine || 'DAST'),
             createdAt: Date.now(),
-            sastPromise: null
+            sastPromise: null,
+            iastPrepared: false
         }
-        this.ptkChildTabRecords.set(this._ptkChildTabKey(sessionId, tabId), record)
+        this.ptkChildTabRecords.set(key, record)
 
-        if (this._sessionHasEngine(session, 'IAST')) {
+        if (this._sessionHasEngine(session, 'IAST') && !record.iastPrepared) {
             const iast = this.app?.iast || null
             const iastReady = await this._waitForEngineReady(() => iast?.isScanRunning === true && typeof iast.enrollRelatedScanTab === 'function')
+            if (!iastReady && phase === 'prepared') return { ok: false, reason: 'iast_not_ready' }
             if (iastReady) {
-                await iast.enrollRelatedScanTab(tabId, {
+                const enrolled = await iast.enrollRelatedScanTab(tabId, {
                     parentTabId,
                     role: record.role,
                     url: record.url,
@@ -900,10 +918,16 @@ export class ptk_automation {
                     })
                     return false
                 })
+                if (phase === 'prepared') {
+                    if (!enrolled) return { ok: false, reason: 'iast_enrollment_failed' }
+                    record.iastPrepared = true
+                }
             }
         }
 
-        if (this._sessionHasEngine(session, 'SAST')) {
+        if (phase === 'prepared') return { ok: true, iastPrepared: record.iastPrepared }
+
+        if (this._sessionHasEngine(session, 'SAST') && !record.sastPromise) {
             const sast = this.app?.sast || null
             record.sastPromise = Promise.resolve()
                 .then(async () => {
@@ -1871,6 +1895,9 @@ export class ptk_automation {
         } catch (_) {
             return unavailable('main_bootstrap_runtime_unavailable')
         }
+        // Auto excludes ZAP integration modules. Load this only after the
+        // exact active ZAP owner gate above, so Auto's background can start.
+        const { installZapOwnedMainBootstrap } = await import('./integration/zap/zapMainBootstrap.js')
         const result = await installZapOwnedMainBootstrap({
             sender, zapid, browserid, version: manifest?.version,
             extensionOrigin, nonce: message?.nonce,
@@ -2221,6 +2248,57 @@ export class ptk_automation {
 
     getZapManagedScanIds(options = {}) {
         return this.getZapManagedScanContexts(options).map(entry => entry.scanId)
+    }
+
+    async requestZapDastStop(sessionId, { id, tabId, browserid, zapid, sessionKey, timeoutMs } = {}) {
+        const session = this.sessions.get(sessionId)
+        if (!toNonEmptyString(id) || !browserid || !zapid || this.zap?.transport?.getBrowserId?.() !== browserid
+            || session?.source !== 'zap' || session.tabId !== tabId
+            || !Number.isInteger(tabId) || this.activeSessionByTabId.get(tabId) !== sessionId
+            || !sessionKey?.endsWith(`|${zapid}`) || session.zapSessionKey !== sessionKey
+            || session.engines.length !== 2 || !session.engines.includes('DAST')
+            || !session.engines.includes('IAST')) {
+            return { id, result: 'engine_incomplete', error: 'owner_mismatch' }
+        }
+        this._zapDastStops ||= new WeakMap()
+        const existing = this._zapDastStops.get(session)
+        if (existing && existing.id === id) {
+            return (await existing.promise).receipt
+        }
+        if (existing || session.stopRequestedAt || session.status !== 'running') {
+            return { id, result: 'engine_incomplete', error: 'stop_not_available' }
+        }
+        const scanId = toNonEmptyString(session.scanIds?.DAST)
+        const dast = this.app?.dast || this.app?.rattacker
+        if (!scanId || dast?.engine?.scanResult?.scanId !== scanId
+            || this._getDastAutomationCoordinatorState(sessionId)?.automationSession?.id !== sessionId) {
+            return { id, result: 'engine_incomplete', error: 'owner_mismatch' }
+        }
+
+        const boundedTimeoutMs = Math.min(this._normalizeStopTimeoutMs(timeoutMs), ZAP_CLOSE_ENGINE_STOP_TIMEOUT_MS)
+        const stopOptions = withResolvedImmediateAnalysisOptions({
+            zapCloseRequest: true, drainTimeoutMs: boundedTimeoutMs
+        })
+        const promise = Promise.resolve().then(async () => {
+            const stats = await this._stopEnginesAsync(session, boundedTimeoutMs, stopOptions, ['DAST'])
+            const state = session.engineStates.DAST
+            const settled = this._hasZapDastOwnedStopProof(session)
+            const completed = stats.completionStatus === 'completed' && settled && state.drained === true
+            if (!completed && state.completionStatus !== 'engine_incomplete') {
+                session.engineStates.DAST = {
+                    ...state, status: 'cancelled', completionStatus: 'engine_incomplete', drained: false
+                }
+            }
+            const receipt = completed
+                ? { id, result: 'completed' }
+                : { id, result: 'engine_incomplete', error: state.stopTimedOut ? 'stop_timeout' : 'stop_incomplete' }
+            return { stats, receipt }
+        }).catch(() => ({
+            stats: this._createEmptyStats(),
+            receipt: { id, result: 'engine_incomplete', error: 'stop_failed' }
+        }))
+        this._zapDastStops.set(session, { id, scanId, promise })
+        return (await promise).receipt
     }
 
     async requestZapSessionStop(sessionId, options = {}) {
@@ -2674,12 +2752,29 @@ export class ptk_automation {
 
         if (resolution.session?.engines?.includes?.('DAST')) {
             const dast = this.app?.dast || this.app?.rattacker || null
-            try {
-                await dast?.refreshDastRuntimeProgress?.()
-            } catch (error) {
-                debugAutomationLog('[PTK Automation] Failed to refresh DAST runtime progress', {
-                    sessionId: resolution.sessionId,
-                    error: error?.message || String(error)
+            const engine = dast?.engine || null
+            const scanId = resolution.session?.scanIds?.DAST || null
+            const owned = resolution.session?.status === 'running' && !!scanId
+                && engine?.scanResult?.scanId === scanId
+                && (engine?.automationSessionId === resolution.sessionId
+                    || this._getDastAutomationCoordinatorState(resolution.sessionId)?.automationSession?.id === resolution.sessionId)
+            if (owned && typeof dast?.refreshDastRuntimeProgress === 'function') {
+                const stillOwned = () => this.sessions.get(resolution.sessionId) === resolution.session
+                    && resolution.session.status === 'running'
+                    && resolution.session.scanIds?.DAST === scanId
+                    && dast?.engine === engine && engine?.scanResult?.scanId === scanId
+                Promise.resolve().then(() => dast.refreshDastRuntimeProgress()).then(() => {
+                    if (stillOwned() && resolution.session.engineStates?.DAST) {
+                        delete resolution.session.engineStates.DAST.progressRefreshError
+                    }
+                }).catch((error) => {
+                    if (stillOwned() && resolution.session.engineStates?.DAST) {
+                        resolution.session.engineStates.DAST.progressRefreshError = 'dast_runtime_progress_unavailable'
+                    }
+                    debugAutomationLog('[PTK Automation] Failed to refresh DAST runtime progress', {
+                        sessionId: resolution.sessionId,
+                        error: error?.message || String(error)
+                    })
                 })
             }
         }
@@ -3592,6 +3687,9 @@ export class ptk_automation {
 
     // Use adapter.stop() which waits for idle
     async _stopEngines(session, timeoutMs = 180000, options = {}) {
+        if (this._zapDastStops?.has(session)) {
+            return this._stopEnginesAsync(session, timeoutMs, options)
+        }
         const stats = { findingsCount: 0, bySeverity: { critical: 0, high: 0, medium: 0, low: 0, info: 0 } }
 
         for (const engineName of session.engines) {
@@ -3614,12 +3712,20 @@ export class ptk_automation {
                 const resolvedStats = this._resolveStoppedEngineStats(engineName, session, engineStats)
                 this._mergeStats(stats, resolvedStats)
                 const incomplete = engineStats?.completionStatus === 'engine_incomplete'
+                const completionStatus = engineStats?.completionStatus || 'completed'
+                const keepSastPartial = completionStatus === 'completed' && engineName === 'SAST'
+                    && session.engineStates.SAST?.completionStatus === 'partial'
                 session.engineStates[engineName] = Object.assign({}, session.engineStates[engineName], {
                     status: incomplete ? 'cancelled' : 'stopped',
-                    completionStatus: engineStats?.completionStatus || (incomplete ? 'engine_incomplete' : 'completed'),
+                    completionStatus: keepSastPartial ? 'partial' : completionStatus,
                     drained: engineStats?.drained !== false
                 })
                 if (incomplete) stats.completionStatus = 'engine_incomplete'
+                if (completionStatus === 'partial' || keepSastPartial) {
+                    stats.completionStatus = 'engine_incomplete'
+                    stats.incompleteEngines = Array.isArray(stats.incompleteEngines) ? stats.incompleteEngines : []
+                    if (!stats.incompleteEngines.includes(engineName)) stats.incompleteEngines.push(engineName)
+                }
             } catch (err) {
                 session.engineStates[engineName] = {
                     status: 'error',
@@ -3838,23 +3944,26 @@ export class ptk_automation {
      * Stop engines asynchronously (fire-and-forget with completion tracking)
      * Updates engineStates as each engine stops
      */
-    async _stopEnginesAsync(session, timeoutMs = 180000, options = {}) {
+    async _stopEnginesAsync(session, timeoutMs = 180000, options = {}, onlyEngines = null) {
         const stats = this._createEmptyStats()
         stats.completionStatus = 'completed'
         stats.incompleteEngines = []
+        const earlyDastStop = !onlyEngines ? this._zapDastStops?.get(session) : null
+        const engineNames = onlyEngines || (earlyDastStop
+            ? session.engines.filter(engine => engine !== 'DAST') : session.engines)
 
         // An already released DAST owner has no new stop outcome. Reuse only
         // this registered session's proven terminal state, never empty stats.
         const retainedDast = this._getRetainedDastStopOutcome(session.id)
         // Mark all engines as stopping
-        for (const engineName of session.engines) {
+        for (const engineName of engineNames) {
             session.engineStates[engineName] = session.engineStates[engineName] || {}
             if (engineName === 'DAST' && retainedDast) continue
             session.engineStates[engineName].status = 'stopping'
         }
 
         // Stop each engine with individual error handling
-        const stopPromises = session.engines.map(async (engineName) => {
+        const stopPromises = engineNames.map(async (engineName) => {
             const adapter = this.engines?.getAdapter(engineName)
             if (!adapter) {
                 session.engineStates[engineName].status = 'error'
@@ -3947,8 +4056,8 @@ export class ptk_automation {
                     && !session.engineStates[engineName]?.stopTimedOut
                     ? { sessionId: session.id, scanId: localScanId, closeRequestId: localCloseRequestId }
                     : null
-                const completedStop = qualifyCompletedStop && !timedOut && !engineStats?.error
-                    && engineStats?.completionStatus === 'completed' && engineStats.drained === true
+                const producerStopped = qualifyCompletedStop && !timedOut && !engineStats?.error
+                    && ['completed', 'engine_incomplete'].includes(engineStats?.completionStatus)
                     && this.sessions.get(session.id) === session
                     && (this.app?.dast || this.app?.rattacker) === localDast
                     && localDast.engine === localEngine && localEngine.isRunning === false
@@ -3960,21 +4069,27 @@ export class ptk_automation {
                     && (localRuntime.remote === true
                         ? !!localEngine.getRemoteCleanupReceipt?.({ sessionId: session.id, scanId: localScanId })
                         : localEngine.scanResult === localScanResult && localScanResult.scanId === localScanId)
+                const completedStop = producerStopped
+                    && engineStats.completionStatus === 'completed' && engineStats.drained === true
                 if (engineName === 'DAST' && !retainedDast) {
                     this._remoteCleanupOwners ||= new WeakMap()
                     this._remoteCleanupOwners.delete(session)
                     // Reuse this existing exact-owner record for a completed
                     // original local/remote Stop too. It is internal settlement
                     // proof, never a manufactured close-bound cleanup marker.
-                    if (remoteCleanup || completedStop) this._remoteCleanupOwners.set(session, {
+                    if (remoteCleanup || completedStop || (onlyEngines && producerStopped)) this._remoteCleanupOwners.set(session, {
                         facade: localEngine, runtime: localRuntime, coordinator: localCoordinator, state: localState,
-                        completedStop: !!completedStop, scanId: localScanId, owner: localOwner,
+                        producerStopped: !!producerStopped, completedStop: !!completedStop,
+                        scanId: localScanId, owner: localOwner,
                         captureLeases: localCaptureLeases, scanResult: localScanResult
                     })
                 }
+                const completionStatus = engineStats?.completionStatus || 'completed'
+                const keepSastPartial = completionStatus === 'completed' && engineName === 'SAST'
+                    && session.engineStates.SAST?.completionStatus === 'partial'
                 session.engineStates[engineName] = Object.assign({}, session.engineStates[engineName], {
                     status: incomplete ? 'cancelled' : 'stopped',
-                    completionStatus: incomplete ? 'engine_incomplete' : (engineStats?.completionStatus || 'completed'),
+                    completionStatus: incomplete ? 'engine_incomplete' : keepSastPartial ? 'partial' : completionStatus,
                     drained: engineStats?.drained !== false && !timedOut,
                     stopTimedOut: timedOut || undefined,
                     ...(engineName === 'DAST' && !retainedDast ? { localCleanup, remoteCleanup } : {})
@@ -3989,6 +4104,10 @@ export class ptk_automation {
                 if (incomplete) {
                     stats.completionStatus = 'engine_incomplete'
                     stats.incompleteEngines.push(engineName)
+                }
+                if (completionStatus === 'partial' || keepSastPartial) {
+                    stats.completionStatus = 'engine_incomplete'
+                    if (!stats.incompleteEngines.includes(engineName)) stats.incompleteEngines.push(engineName)
                 }
 
                 // Aggregate stats
@@ -4008,6 +4127,20 @@ export class ptk_automation {
         })
 
         await Promise.all(stopPromises)
+        if (earlyDastStop) {
+            const outcome = await earlyDastStop.promise
+            this._mergeStats(stats, outcome.stats)
+            if (outcome.receipt.result !== 'completed' || !this._hasZapDastOwnedStopProof(session)) {
+                stats.completionStatus = 'engine_incomplete'
+                stats.incompleteEngines.push('DAST')
+                const state = session.engineStates.DAST
+                if (state?.completionStatus !== 'engine_incomplete') {
+                    session.engineStates.DAST = {
+                        ...state, status: 'cancelled', completionStatus: 'engine_incomplete', drained: false
+                    }
+                }
+            }
+        }
         return stats
     }
 
@@ -4139,7 +4272,15 @@ export class ptk_automation {
             ? (stats?.completionStatus === 'publisher_incomplete' ? 'publisher_incomplete' : 'engine_incomplete')
             : 'completed'
         session.finishedAt = new Date().toISOString()
-        session.status = completionStatus === 'completed' ? 'completed' : 'cancelled'
+        const physicalTerminal = Array.isArray(session.engines) && session.engines.length > 0
+            && session.engines.every((engineName) => {
+                const state = session.engineStates?.[engineName]
+                return ['stopped', 'completed'].includes(state?.status)
+                    && ['completed', 'partial'].includes(state?.completionStatus)
+                    && state.drained === true && !state.error && !state.stopTimedOut
+                    && !!session.scanIds?.[engineName]
+            })
+        session.status = completionStatus === 'completed' || physicalTerminal ? 'completed' : 'cancelled'
         session.completionStatus = completionStatus
         session.releaseStatus = completionStatus === 'completed' ? 'clean' : 'incomplete'
 
@@ -4262,6 +4403,7 @@ export class ptk_automation {
         const boundedTimeoutMs = Math.max(250, Math.min(5000, this._normalizeStopTimeoutMs(timeoutMs)))
         setTimeout(() => {
             for (const engineName of engineNames) {
+                if (engineName === 'DAST' && this._zapDastStops?.has(session)) continue
                 const adapter = this.engines?.getAdapter?.(engineName)
                 if (!adapter || typeof adapter.stop !== 'function') continue
                 Promise.resolve()
@@ -5649,6 +5791,14 @@ export class ptk_automation {
         for (const engineName of session.engines) {
             const engineState = session.engineStates[engineName] || {}
             const progress = this._getEngineProgress(engineName, engineState, session)
+            if (engineName === 'SAST'
+                && engineState.status === 'stopped' && engineState.completionStatus === 'partial') {
+                // Stop resets live collection state. Keep the final coverage outcome in this session.
+                progress.completionStatus = 'partial'
+                progress.phase = 'error'
+                progress.collectionState = 'collection_failed'
+                progress.analysisState = 'error'
+            }
             enginesProgress[engineName] = progress
             if (!firstEngineError && typeof engineState?.error === 'string' && engineState.error.trim()) {
                 firstEngineError = `${engineName}:${engineState.error.trim()}`
@@ -5759,13 +5909,18 @@ export class ptk_automation {
             return unavailable('engine_identity_invalid')
         }
         const scanIds = {}
+        const earlyDastStop = this._zapDastStops?.get(session)
         for (const engine of engines) {
             const scanId = session.scanIds?.[engine]
             if (typeof scanId !== 'string' || !scanId.trim() || scanId.length > 128) {
                 return unavailable('scan_identity_pending')
             }
             const status = session.engineStates?.[engine]?.status
-            if (status !== ENGINE_STATUS_RUNNING && status !== ENGINE_STATUS_COMPLETED) {
+            // The selected DAST identity remains part of the visit evidence cut.
+            // Its stop must not invalidate admission for the still-owned IAST scan.
+            const retainedDastIdentity = engine === 'DAST' && earlyDastStop?.scanId === scanId
+                && ['stopping', 'stopped', 'cancelled', 'error'].includes(status)
+            if (status !== ENGINE_STATUS_RUNNING && status !== ENGINE_STATUS_COMPLETED && !retainedDastIdentity) {
                 return unavailable('engine_not_ready')
             }
             scanIds[engine] = scanId
@@ -5959,17 +6114,26 @@ export class ptk_automation {
         // drain be authoritative. Requested Partial remains Partial.
         telemetry.producerSettled = !!(telemetry.remoteCleanup || telemetry.localCleanup)
             || this._hasCompletedZapDastStopProof(session, engineState)
+        if (this._zapDastStops?.has(session)) {
+            telemetry.earlyDastStop = true
+            telemetry.earlyDastStopSettled = this._hasZapDastOwnedStopProof(session)
+        }
         return telemetry
     }
 
     _hasCompletedZapDastStopProof(session, engineState) {
+        return this._remoteCleanupOwners?.get(session)?.completedStop === true
+            && session.status === 'completed' && session.completionStatus === 'completed' && !!session.finishedAt
+            && ['stopped', 'completed'].includes(engineState?.status)
+            && engineState.completionStatus === 'completed' && engineState.drained === true
+            && !engineState.error && !engineState.stopTimedOut
+            && this._hasZapDastOwnedStopProof(session)
+    }
+
+    _hasZapDastOwnedStopProof(session) {
         const proof = this._remoteCleanupOwners?.get(session)
         const dast = this.app?.dast || this.app?.rattacker
-        if (!proof?.completedStop || session?.source !== 'zap' || this.sessions.get(session.id) !== session
-            || session.status !== 'completed' || session.completionStatus !== 'completed' || !session.finishedAt
-            || !['stopped', 'completed'].includes(engineState?.status)
-            || engineState.completionStatus !== 'completed' || engineState.drained !== true
-            || engineState.error || engineState.stopTimedOut
+        if (!proof?.producerStopped || session?.source !== 'zap' || this.sessions.get(session.id) !== session
             || session.scanIds?.DAST !== proof.scanId || proof.owner?.id !== session.id
             || dast?.engine !== proof.facade || dast.runtimeController !== proof.runtime
             || dast.sessionCoordinator !== proof.coordinator || proof.coordinator.getState() !== proof.state
@@ -6138,6 +6302,7 @@ export class ptk_automation {
 
         return {
             status: engineState?.status || 'unknown',
+            completionStatus: engineState?.completionStatus || null,
             isRunning: normalized.isSessionRunning === true,
             isSessionRunning: normalized.isSessionRunning === true,
             isAnalysisRunning: normalized.isAnalysisRunning === true,
@@ -6422,6 +6587,8 @@ export class ptk_automation {
 
         if (engineState.error) {
             result.error = engineState.error
+        } else if (engineState.progressRefreshError) {
+            result.error = engineState.progressRefreshError
         }
         if (session?.source === 'zap') {
             result.targetWindowRequired = false

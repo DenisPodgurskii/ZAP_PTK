@@ -1215,6 +1215,14 @@ class ZapTransport {
             body.closeRequestAck = payload.closeRequestAck
         }
 
+        if (payload.dastStopSupported === true) {
+            body.dastStopSupported = true
+            const receipt = payload.dastStopReceipt
+            if (receipt) {
+                body.dastStopReceipt = { id: receipt.id, result: receipt.result, error: receipt.error }
+            }
+        }
+
         try {
             const response = await this._postJsonWithRetry(controlUrl, body, 'zap_control_failed', {
                 timeoutMs: CALLBACK_CONTROL_POST_TIMEOUT_MS,
@@ -1320,6 +1328,10 @@ class ZapTransport {
                 const requestBody = {
                     zapid,
                     browserid: this.browserid
+                }
+                // Tells ZAP it can answer with startPending, with no config, to make PTK wait
+                if (options?.supportsStartPending !== false) {
+                    requestBody.supportsStartPending = true
                 }
                 const targetUrl = toNonEmptyString(options?.targetUrl)
                 if (targetUrl) {

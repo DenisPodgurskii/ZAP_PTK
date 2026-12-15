@@ -120,6 +120,12 @@ function createBatchId() {
     throw new Error('secure_random_unavailable')
 }
 
+// ZAP holds PTK until the browser is ready (e.g. authenticated) or the scan ends, so cap how long to
+// wait before proceeding regardless.
+const ZAP_START_PENDING_POLL_MS = 1000
+const ZAP_START_PENDING_MAX_POLL_MS = 10000
+const ZAP_START_PENDING_MAX_WAIT_MS = 240000
+
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms))
 }
@@ -391,10 +397,16 @@ class ZapBridge {
         if (named.requiredEngines.length === 1 && named.requiredEngines[0] === 'DAST') {
             return this._getOwnedDastVisitEvidenceCut(owner, named)
         }
-        if (!named.requiredEngines.includes('IAST')
+        const iastRequired = named.requiredEngines.includes('IAST')
+        const sastRequired = named.requiredEngines.includes('SAST')
+        if ((!iastRequired && !sastRequired)
             || typeof this.browserCapture?.getVerifiedCurrentRootDocument !== 'function'
             || typeof this.browserCapture?.getCurrentRootDocument !== 'function'
-            || typeof this.app?.iast?.getCurrentIastObservationSnapshot !== 'function'
+            || (iastRequired && typeof this.app?.iast?.getCurrentIastObservationSnapshot !== 'function')
+            || (sastRequired && (typeof named.scanIds?.SAST !== 'string'
+                || !named.scanIds.SAST
+                || this.browserCapture?.hasActiveSourceOwner?.({
+                    ...owner, scanId: named.scanIds.SAST }) !== true))
             || typeof globalThis.browser?.webNavigation?.getFrame !== 'function') {
             return unavailable('visit_observer_unavailable')
         }
@@ -410,15 +422,16 @@ class ZapBridge {
             if (!root || root.zapid !== owner.zapid || root.browserid !== owner.browserid
                 || root.tabId !== owner.tabId || typeof root.url !== 'string'
                 || !/^https?:\/\//u.test(root.url)) return unavailable('visit_root_unavailable')
-            const sastRequired = named.requiredEngines.includes('SAST')
             const frame = await globalThis.browser.webNavigation.getFrame({
                 tabId: owner.tabId, frameId: 0
             })
             if (!frame || typeof frame.documentId !== 'string' || !frame.documentId
                 || !sameDocumentUrl(frame.url, root.url)) return unavailable('visit_document_unbound')
-            const iastRequest = { tabId: owner.tabId, frameId: 0, documentId: frame.documentId }
-            const iast = await this.app.iast.getCurrentIastObservationSnapshot(iastRequest)
-            if (iast && (iast.scanId !== named.scanIds.IAST
+            const iast = iastRequired
+                ? await this.app.iast.getCurrentIastObservationSnapshot({
+                    tabId: owner.tabId, frameId: 0, documentId: frame.documentId })
+                : null
+            if (iastRequired && iast && (iast.scanId !== named.scanIds.IAST
                 || iast.documentId !== frame.documentId)) return unavailable('visit_iast_owner_mismatch')
             const frameAfter = await globalThis.browser.webNavigation.getFrame({
                 tabId: owner.tabId, frameId: 0
@@ -433,6 +446,8 @@ class ZapBridge {
             const namedAfter = this.getOwnedVisitScanIdentities(owner)
             if (!sameRoot(root, lastRoot) || frameAfter?.documentId !== frame.documentId
                 || !sameDocumentUrl(frameAfter?.url, root.url) || namedAfter.ok !== true
+                || (sastRequired && this.browserCapture?.hasActiveSourceOwner?.({
+                    ...owner, scanId: named.scanIds.SAST }) !== true)
                 || named.requiredEngines.join(',') !== namedAfter.requiredEngines.join(',')
                 || named.requiredEngines.some(engine => named.scanIds[engine] !== namedAfter.scanIds[engine])) {
                 return unavailable('visit_cut_changed')
@@ -440,10 +455,13 @@ class ZapBridge {
             // Source admission and final close account for SAST/IAST work.
             // Their progress must not be a prerequisite for page execution.
             return { ok: true, kind: 'evidence_cut', root,
-                iast: { scanId: named.scanIds.IAST, documentId: frame.documentId,
+                iast: iastRequired ? { scanId: named.scanIds.IAST,
+                    documentId: frame.documentId,
                     documentGeneration: iast?.documentGeneration || null,
-                    revision: iast?.revision ?? null },
+                    revision: iast?.revision ?? null } : { required: false },
                 sast: sastRequired ? { scanId: named.scanIds.SAST } : { required: false },
+                ...(named.requiredEngines.includes('DAST')
+                    ? { dast: { scanId: named.scanIds.DAST } } : {}),
                 publisher: { drained: false } }
         } catch (_) {
             return unavailable('visit_cut_unavailable')
@@ -498,6 +516,7 @@ class ZapBridge {
             }
             return { ok: true, kind: 'evidence_cut', root,
                 iast: { required: false }, sast: { required: false },
+                dast: { scanId: named.scanIds.DAST },
                 publisher: { drained: false },
                 evidence: { complete: true, iastReady: false,
                     sastReady: false, streamRebindVerified: true } }
@@ -614,7 +633,8 @@ class ZapBridge {
                 documentUrlWithoutFragment(root.url)],
             iast: cut.iast.required === false ? [false]
                 : [cut.iast.scanId, cut.iast.documentId],
-            sast: cut.sast?.required === false ? [false] : [cut.sast?.scanId]
+            sast: cut.sast?.required === false ? [false] : [cut.sast?.scanId],
+            dast: cut.dast ? [cut.dast.scanId] : [false]
         })
     }
 
@@ -949,7 +969,8 @@ class ZapBridge {
                 && start?.browserid === browserid
                 && start?.targetUrl === normalizedTargetUrl
                 && Array.isArray(start?.engines)
-                && (start.engines.includes('IAST') || start.engines.includes('DAST'))
+                && start.engines.length > 0
+                && start.engines.every(engine => ['DAST', 'IAST', 'SAST'].includes(engine))
                 && isValidTabId(start.tabId)
                 && typeof start.sessionId === 'string' && start.sessionId)
             if (matching.length > 1) return unavailable('visit_prestart_started_ambiguous')
@@ -980,7 +1001,7 @@ class ZapBridge {
         }
         const engines = pending?.engines || existing?.engines
         if (!Array.isArray(engines) || !engines.length
-            || (!engines.includes('IAST') && !engines.includes('DAST'))) {
+            || engines.some(engine => !['DAST', 'IAST', 'SAST'].includes(engine))) {
             return unavailable('visit_prestart_iast_not_enabled')
         }
         let callbackTab
@@ -1014,46 +1035,66 @@ class ZapBridge {
                 || existing.tabId !== tabId || existing.targetUrl !== normalizedTargetUrl))) {
             return unavailable('visit_prestart_target_changed')
         }
-        if (engines.length === 1 && engines[0] === 'DAST') {
+        const metadataOnlyEngines = engines.every(engine => engine === 'DAST' || engine === 'IAST')
+        let named = null
+        if (metadataOnlyEngines) {
             // The callback-time metadata lease can bind a different
             // same-origin document before Client Spider assigns this visit.
-            // Replace only that DAST-only lease, before navigation, with an
-            // exact-URL owner. A failed rearm is an incomplete visit.
+            // Replace only this metadata lease, before navigation, with a
+            // target-assigned owner. A failed rearm is an incomplete visit.
             let rearmed = false
             try {
                 rearmed = await this.browserCapture?.rearmPreparedMetadataVisit?.({
-                    zapid, browserid, tabId, targetUrl: normalizedTargetUrl,
+                    zapid, browserid, tabId, targetUrl: normalizedTargetUrl, engines,
                     isCurrent: () => this.isActive() === true
                         && this.transport.getZapId?.() === zapid
                         && this.transport.getBrowserId?.() === browserid
                         && this.currentSessionKey === sessionKey
                         && this.app?.automation?.sessions?.get(started.sessionId) === session,
-                    isVisitCurrent: () => this.getOwnedVisitScanIdentities({ zapid, browserid, tabId,
-                            sessionId: started.sessionId })?.requiredEngines?.join(',') === 'DAST'
+                    isVisitCurrent: () => {
+                        const current = this.getOwnedVisitScanIdentities({ zapid, browserid, tabId,
+                            sessionId: started.sessionId })
+                        return named?.ok === true && current?.ok === true
+                            && current.requiredEngines?.length === engines.length
+                            && engines.every(engine => current.requiredEngines.includes(engine)
+                                && current.scanIds?.[engine] === named.scanIds?.[engine])
+                    }
                 }) === true
             } catch (_) { rearmed = false }
             if (!rearmed) return unavailable('visit_prestart_capture_rearm_failed')
         }
-        let named = null
         let registration = null
         let metadataReady = false
+        let sourceReady = false
         while (Date.now() < deadline) {
             named = this.getOwnedVisitScanIdentities({
                 zapid, browserid, tabId, sessionId: started.sessionId
             })
             registration = engines.includes('IAST')
                 ? this.app?.iast?.getRegistrationReceipt?.(tabId) : null
-            metadataReady = !engines.includes('IAST')
+            metadataReady = metadataOnlyEngines
                 && this.browserCapture?.hasPreparedMetadataOwner?.({ zapid, browserid, tabId }) === true
+            sourceReady = engines.includes('SAST')
+                && named?.ok === true && named.requiredEngines?.includes('SAST')
+                && named.requiredEngines.length === engines.length
+                && engines.every(engine => named.requiredEngines.includes(engine))
+                && this.browserCapture?.hasActiveSourceOwner?.({ zapid, browserid, tabId,
+                    scanId: named.scanIds?.SAST }) === true
             if (named?.ok === true && (engines.includes('IAST')
                 ? registration?.ready === true && registration?.documentStart === true
-                : metadataReady)) break
+                    && (!metadataOnlyEngines || metadataReady)
+                    && (!engines.includes('SAST') || sourceReady)
+                : (metadataReady || sourceReady))) break
             await sleep(50)
         }
         if (named?.ok !== true
+            || named.requiredEngines?.length !== engines.length
+            || !engines.every(engine => named.requiredEngines.includes(engine))
             || (engines.includes('IAST')
                 ? registration?.ready !== true || registration?.documentStart !== true
-                : !metadataReady)
+                    || (metadataOnlyEngines && !metadataReady)
+                    || (engines.includes('SAST') && !sourceReady)
+                : !(metadataReady || sourceReady))
             || this.isActive() !== true || this.transport.getZapId?.() !== zapid
             || this.transport.getBrowserId?.() !== browserid
             || this.app?.automation?.sessions?.get(started.sessionId) !== session) {
@@ -1062,7 +1103,7 @@ class ZapBridge {
         return { ok: true, kind: 'visit_prestarted', sessionId: started.sessionId,
             zapid, browserid, tabId, requiredEngines: named.requiredEngines,
             scanIds: named.scanIds, iastDocumentStart: engines.includes('IAST'),
-            captureReady: metadataReady,
+            captureReady: metadataReady || sourceReady,
             scopeSource: existing ? 'existing_exact_target'
                 : (configuredScope ? 'configured_scope' : 'client_launch_target') }
     }
@@ -1396,6 +1437,34 @@ class ZapBridge {
                 inFlightBatches: 1,
                 error: err?.message || String(err)
             })
+        }
+    }
+
+    async getClosePublisherDrainReceipt({ sessionId, zapid, closeRequestId } = {}) {
+        const automation = this.app?.automation
+        const session = automation?.sessions?.get?.(sessionId)
+        if (!session || session.source !== 'zap' || this.isActive() !== true
+            || this.transport?.getZapId?.() !== zapid
+            || !session.zapSessionKey?.endsWith(`|${zapid}`)
+            || session.closeRequestId !== closeRequestId || session.closeRequestAck !== true
+            || session.closeIdleVerified !== true || !session.finishedAt
+            || !['completed', 'cancelled'].includes(session.status)
+            || !session.engines?.length || !session.engines.every(engineName => {
+                const state = session.engineStates?.[engineName]
+                return !!session.scanIds?.[engineName]
+                    && ['stopped', 'completed'].includes(state?.status)
+                    && state.drained === true && !state.error && !state.stopTimedOut
+            }) || session.engines.includes('DAST')
+                && automation._hasZapDastOwnedStopProof?.(session) !== true
+            || this.publisher?.disabled === true
+            || typeof this.publisher?.getDrainState !== 'function') return false
+        try {
+            const state = await this.publisher.getDrainState()
+            return this.publisher.disabled !== true
+                && this.isActive() === true && this.transport?.getZapId?.() === zapid
+                && this._normalizePublisherState(state).drained === true
+        } catch (_) {
+            return false
         }
     }
 
@@ -1738,6 +1807,8 @@ class ZapBridge {
         monitor.lastControlPollAt = now
         try {
             const publisherState = await this._getPublisherStateForProgress()
+            const automation = this.app?.automation
+            const dastStopSupported = typeof automation?.requestZapDastStop === 'function'
             const response = await this.transport.postControlJson({
                 contractVersion: ZAP_PROGRESS_CONTRACT_VERSION,
                 zapid: monitor.zapid,
@@ -1747,9 +1818,19 @@ class ZapBridge {
                 closeRequestId: monitor.closeRequest?.id || null,
                 closeRequestAck: monitor.closeRequest?.acked === true,
                 closeRequestMode: monitor.closeRequest?.mode || null,
+                ...(dastStopSupported ? {
+                    dastStopSupported: true,
+                    dastStopReceipt: monitor.dastStop?.acknowledged ? undefined : monitor.dastStop?.receipt
+                } : {}),
                 publisher: publisherState,
                 source
             })
+            if (monitor.dastStop?.receipt && response?.data?.dastStopAcknowledged === monitor.dastStop.id) {
+                monitor.dastStop.acknowledged = true
+            }
+            if (dastStopSupported && response?.data?.closeRequested !== true) {
+                this._handleZapDastStop(monitor, response?.data?.dastStop, automation)
+            }
             await this._handleZapProgressControlResponse(monitor, response?.data, {
                 source: source || 'control_poll'
             })
@@ -1760,6 +1841,31 @@ class ZapBridge {
         } finally {
             monitor.controlPollInFlight = false
         }
+    }
+
+    _handleZapDastStop(monitor, request, automation) {
+        const id = toNonEmptyString(request?.id)
+        const browserid = this.transport?.getBrowserId?.()
+        const tabId = monitor.lastRuntimeSnapshot?.tabId
+        if (!id || id.length > 128 || request.mode !== 'stop_dast_and_drain' || !browserid
+            || request.browserid !== browserid || request.zapid !== monitor.zapid
+            || !monitor.sessionId || request.sessionId !== monitor.sessionId
+            || monitor.lastRuntimeSnapshot?.sessionId !== monitor.sessionId
+            || !Number.isInteger(tabId) || tabId < 0
+            || this._progressMonitorsByKey.get(this._progressMonitorKey(monitor)) !== monitor
+            || monitor.closeRequest || monitor.dastStop
+            || monitor.requiredEngines?.length !== 2
+            || !monitor.requiredEngines.includes('DAST') || !monitor.requiredEngines.includes('IAST')) return
+
+        const operation = { id, receipt: null }
+        monitor.dastStop = operation
+        // Leave the control poll free to receive a concurrent owner close.
+        void automation.requestZapDastStop(monitor.sessionId, {
+            id, tabId, browserid, zapid: monitor.zapid, sessionKey: monitor.sessionKey,
+            timeoutMs: request.timeoutMs
+        }).then(receipt => { operation.receipt = receipt }, () => {
+            operation.receipt = { id, result: 'engine_incomplete', error: 'stop_failed' }
+        })
     }
 
     pollControlMonitors({ source = 'external' } = {}) {
@@ -2303,11 +2409,13 @@ class ZapBridge {
     _deriveZapProgressState(monitor, runtimeSnapshot) {
         const requiredEngines = this._getRequiredZapEngines(monitor, runtimeSnapshot)
         const engineStates = this._deriveZapEngineStates(monitor, runtimeSnapshot, requiredEngines)
+        const stopRequested = Boolean(runtimeSnapshot?.stopRequestedAt)
+        const awaitingOwnerClose = !stopRequested && runtimeSnapshot?.engines?.DAST?.telemetry?.earlyDastStop === true
         const sessionMessage = toNonEmptyString(runtimeSnapshot?.message)
         const errorMessage = sessionMessage || this._findFirstEngineMessage(engineStates, requiredEngines)
         if (errorMessage) {
             const settled = this._areRequiredEnginesSettled(engineStates, requiredEngines)
-            const terminal = settled
+            const terminal = settled && !awaitingOwnerClose
             return {
                 status: terminal ? ZAP_PROGRESS_STATUS_ERROR : ZAP_PROGRESS_STATUS_RUNNING,
                 progress: terminal ? 100 : this._computeZapAggregateProgress(engineStates, requiredEngines),
@@ -2319,7 +2427,6 @@ class ZapBridge {
             }
         }
 
-        const stopRequested = Boolean(runtimeSnapshot?.stopRequestedAt)
         if (stopRequested) {
             // Quiet engines can precede the owning stop's final qualification.
             // Only the existing owner finalizer may release that boundary.
@@ -2354,7 +2461,7 @@ class ZapBridge {
                 || entry?.telemetry?.isScanRunning === true
         })
         if (passiveAdmissionOpen) monitor.quietSince = null
-        const completed = !passiveAdmissionOpen
+        const completed = !awaitingOwnerClose && !passiveAdmissionOpen
             && this._updateZapIdleGraceWindow(monitor, engineStates, runtimeSnapshot, requiredEngines)
         if (completed) {
             return {
@@ -2473,6 +2580,8 @@ class ZapBridge {
             historySeededRequests: toFiniteNumber(runtime?.historySeededRequests, 0)
         }
         const hasActiveWork = concreteWork > 0 || planning > 0
+        // A running scan can be idle after its exact worker event cursor drains.
+        const verifiedIdle = runtime?.idle === true && !hasActiveWork && remaining <= 0
         const progress = this._computeZapDastProgress(runtime)
 
         if (runtimeEntry.state === 'starting' || runtimeEntry.state === 'deferred_start') {
@@ -2532,6 +2641,9 @@ class ZapBridge {
             }
         }
 
+        if (!verifiedIdle) {
+            return { status: ZAP_PROGRESS_STATUS_RUNNING, progress: clampProgress(progress, 99), details }
+        }
         return {
             status: 'idle',
             progress: 100,
@@ -2640,6 +2752,10 @@ class ZapBridge {
         }
 
         const runtime = runtimeEntry.telemetry || {}
+        if (runtime.completionStatus === 'partial' || runtime.completionStatus === 'engine_incomplete') {
+            return { status: ZAP_PROGRESS_STATUS_CANCELLED, progress: 100,
+                completionStatus: 'engine_incomplete', details: { completionStatus: runtime.completionStatus } }
+        }
         const counters = {}
         for (const [field, value] of [['totalFiles', runtime.totalFiles], ['completedFiles', runtime.completedFiles], ['findingsCount', runtime.findings]]) {
             counters[field] = typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
@@ -3198,6 +3314,9 @@ class ZapBridge {
             || runtimeSnapshot?.sessionId !== monitor.sessionId
             || runtimeSnapshot?.closeRequestId !== closeRequestId
             || runtimeSnapshot?.closeRequestAck !== true) return false
+        // A verified engine-only stop can settle the DAST producer while the
+        // final owner close still determines session outcome and release.
+        if (runtime?.earlyDastStopSettled === true) return true
         // A completed original owned Stop already closed admission and drained
         // native/capture work before this later host close. Reuse that validated
         // internal proof without a second Stop or an invented close token.
@@ -3478,7 +3597,28 @@ class ZapBridge {
         const baseUrl = options.baseUrl || this.transport.getBaseUrl?.()
         const zapid = options.zapid || this.transport.getZapId?.()
         const browserid = this.transport.getBrowserId?.() || null
-        const config = await this.transport.fetchConfig(options)
+        let config = await this.transport.fetchConfig(options)
+        // ZAP answers startPending, with no config, while the browser is still being prepared
+        // (e.g. authenticating). Keep asking until it returns a config with the rules, so nothing
+        // starts before then. Older ZAP versions never answer this.
+        const waitStartedAt = Date.now()
+        while (
+            config?.startPending === true &&
+            config?.ptkConfigFetchFailed !== true &&
+            Date.now() - waitStartedAt < ZAP_START_PENDING_MAX_WAIT_MS
+        ) {
+            const retryAfterMs = Number(config?.retryAfterMs)
+            this._debugLog('[PTK ZAP] ZAP asked PTK to wait before starting; polling config')
+            await sleep(Number.isFinite(retryAfterMs) && retryAfterMs > 0
+                ? Math.min(retryAfterMs, ZAP_START_PENDING_MAX_POLL_MS)
+                : ZAP_START_PENDING_POLL_MS)
+            config = await this.transport.fetchConfig(options)
+        }
+        if (config?.startPending === true && config?.ptkConfigFetchFailed !== true) {
+            // Waited long enough, ask for the real config without allowing a delay
+            this._debugLog('[PTK ZAP] Gave up waiting for ZAP start signal; requesting config anyway')
+            config = await this.transport.fetchConfig({ ...options, supportsStartPending: false })
+        }
         this.supportedIastSchemas = Array.isArray(config?.supportedIastSchemas)
             ? config.supportedIastSchemas.filter(value => [IAST_SCHEMA, IAST_SCHEMA_V2, IAST_SCHEMA_V3].includes(value)) : []
         this._iastCapabilityReceipt = config?.ptkConfigFetchFailed === true ? null : Object.freeze({
@@ -4051,9 +4191,8 @@ class ZapBridge {
 
         const status = startResult?.status
         if (status === 'starting' || status === 'started' || status === 'already_running') {
-            if (!safeEngines.includes('SAST') && !safeEngines.includes('DAST')) {
-                await this.browserCapture?.stop()
-            }
+            // IAST-only visits still need the prepared native metadata lease
+            // for their exact root-document cut. Final close releases it.
             this._lastStartKey = startKey
             this._lastStartSessionId = startResult?.sessionId || this._lastStartSessionId
             this._lastStartsByKey.set(startKey, {

@@ -178,6 +178,7 @@ export class ChromiumCaptureAdapter {
 
     setEventSink(fn) { this.sink = fn }
     setAdmission(fn) { this.admit = fn }
+    setSourceReadGrant(fn) { this.sourceReadGrant = fn }
     setBudgetHooks(hooks) { this.budget = hooks }
     async getBrowserSastDocument(sender) {
         const tabId = sender?.tab?.id, documentId = sender?.documentId
@@ -1148,6 +1149,37 @@ export class ChromiumCaptureAdapter {
         this.jobs.push({ state, record: { ...record }, charge, budgetRecord })
         this._pump()
     }
+    async _revalidatedSource(state, record) {
+        // A 304 has no wire body. Read only this already-admitted, currently
+        // loaded script; never replace the HTTP exchange with cached bytes.
+        const grant = this.sourceReadGrant?.(record)
+        if (this.sourceReadGrant && !grant) return
+        const current = () => state.alive && this.tabs.get(state.tabId) === state
+            && state.frames.get(record.frameId)?.documentId === record.documentId
+            && (!record.sessionId || state.childStates.get(record.sessionId)?.generation === record.sessionGeneration)
+            && (grant ? grant.isCurrent() : this.admit(record, 'sources'))
+        const find = tree => {
+            if (tree?.frame?.id === record.frameId) return tree
+            for (const child of tree?.childFrames || []) { const found = find(child); if (found) return found }
+            return null
+        }
+        if (!current()) return
+        try {
+            const tree = find((await this.send(state.tabId, 'Page.getResourceTree', {}, record.sessionId)).frameTree)
+            if (!current() || tree?.frame?.loaderId !== record.documentId
+                || !tree.resources?.some(resource => resource.url === record.url && resource.type === 'Script')) throw new Error('unavailable')
+            const result = await this.send(state.tabId, 'Page.getResourceContent', { frameId: record.frameId, url: record.url }, record.sessionId)
+            const after = find((await this.send(state.tabId, 'Page.getFrameTree', {}, record.sessionId)).frameTree)
+            if (!current() || after?.frame?.loaderId !== record.documentId || result.base64Encoded
+                || typeof result.content !== 'string' || !result.content.length || result.content.length * 2 > this.maxResourceBytes) throw new Error('unavailable')
+            const source = { ...record, scriptId: `revalidated:${record.requestId}:${record.hop || 0}`,
+                sourceProvenance: 'browser-resource-revalidation', body: result.content, base64Encoded: false, complete: true }
+            if ((grant ? grant.reserve(source) : this.admit(source, 'sources')) && current()) this._emit('script', source)
+        } catch {
+            if (grant) grant.reportGap()
+            else if (state.alive) this._emit('gap', { ...record, reason: 'revalidated_source_unavailable', complete: false })
+        }
+    }
     _pump() {
         while (this.running < 2 && this.jobs.length) {
             const job = this.jobs.shift()
@@ -1171,7 +1203,8 @@ export class ChromiumCaptureAdapter {
                         // Synchronous ownership transfer, not a second retained
                         // body copy. The manager rechecks/charges immutable data.
                         this.budget.release(record, 'chunks')
-                        this._emit('body', { ...record, body, text: result.base64Encoded ? undefined : body, base64Encoded: !!result.base64Encoded, complete: true })
+                        this._emit('body', { ...record, body, base64Encoded: !!result.base64Encoded, complete: true })
+                        if (!body && record.response?.status === 304 && record.resourceType === 'Script') await this._revalidatedSource(state, record)
                     }
                 } catch { if (state.alive && currentChild()) this._emit('gap', { ...record, complete: false, reason: 'body_read_unavailable' }) }
             }).finally(() => {

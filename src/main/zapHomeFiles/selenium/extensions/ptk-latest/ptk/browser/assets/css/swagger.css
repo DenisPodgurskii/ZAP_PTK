@@ -1,18 +1,17 @@
-html,
-body {
-  height: 100%;
+html {
+  scrollbar-width: auto;
 }
 
 body {
-  overflow: hidden;
+  overflow: visible;
 }
 
-.swagger-page-content {
+#pagecontent.swagger-page-content {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  height: calc(100vh - 45px);
+  height: auto;
   padding: 4px;
 }
 
@@ -59,7 +58,7 @@ body {
   border-radius: 4px;
   flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
+  overflow: visible;
 }
 
 #swagger-ui .topbar {

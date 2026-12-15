@@ -348,6 +348,14 @@ function isLocationMember(node, property) {
   return parts[parts.length - 1] === property;
 }
 
+function isCurrentLocationSelfAssignment(node) {
+  if (node?.type !== "AssignmentExpression" || node.operator !== "=") return false;
+  return [node.left, node.right].every(member =>
+    member?.object?.type === "Identifier" && member.object.name === "location"
+    && isLocationMember(member, "href")
+  );
+}
+
 function flattenStringConcatenation(node, output = []) {
   if (node?.type === "BinaryExpression" && node.operator === "+") {
     flattenStringConcatenation(node.left, output);
@@ -1654,8 +1662,52 @@ export function buildGlobalTaintContext(ast, options = {}) {
   return { ast, graph, originTable, stats: { totalOrigins: originTable.length } };
 }
 
+// This graph-only check can rule out a finding without exploring call contexts.
+// It deliberately ignores sanitizer and call-stack constraints, so any possible
+// positive continues through the original context-sensitive walk below.
+function hasPotentialAcceptedOriginUpstream(globalCtx, startId, sourceKinds) {
+  const graph = globalCtx?.graph;
+  const origins = globalCtx?.originTable;
+  if (!graph || !Array.isArray(origins)
+      || typeof graph.getOrigins !== "function"
+      || typeof graph.getUpstream !== "function") return true;
+
+  const pending = [startId];
+  const seen = new Set([startId]);
+  try {
+    for (let head = 0; head < pending.length; head++) {
+      const nodeId = pending[head];
+      const originIds = graph.getOrigins(nodeId);
+      if (originIds) {
+        if (typeof originIds[Symbol.iterator] !== "function") return true;
+        for (const originId of originIds) {
+          const origin = origins[originId];
+          if (!origin) return true;
+          if (!sourceKinds.size || sourceKinds.has(origin.kind)) return true;
+        }
+      }
+
+      const upstream = graph.getUpstream(nodeId);
+      if (!Array.isArray(upstream)) return true;
+      for (const edge of upstream) {
+        const fromId = edge?.fromNodeId;
+        if (fromId == null) return true;
+        if (seen.has(fromId)) continue;
+        seen.add(fromId);
+        pending.push(fromId);
+      }
+    }
+    return false;
+  } catch (_) {
+    // An uncertain graph must use the existing query, never lose a finding.
+    return true;
+  }
+}
+
 export function queryTaintForRule(globalCtx, rulePack, sinkPayloadNode, queryOptions = {}) {
   if (!globalCtx || !globalCtx.graph || !sinkPayloadNode) return [];
+  if (rulePack?.metadata?.id === "open-redirection-taint"
+    && isCurrentLocationSelfAssignment(queryOptions.sinkNode)) return [];
   const sem = rulePack?.taintSemantics || {};
   const sourceKinds = new Set(sem.sourceKinds || []);
   const sanitizerIds = sem.sanitizers?.ids || new Set();
@@ -1669,6 +1721,7 @@ export function queryTaintForRule(globalCtx, rulePack, sinkPayloadNode, queryOpt
   const graph = globalCtx.graph;
   const startId = graph.nodeIdForAstNode(sinkPayloadNode);
   if (!startId) return [];
+  if (!hasPotentialAcceptedOriginUpstream(globalCtx, startId, sourceKinds)) return [];
 
   const queue = [{ nodeId: startId, sanitized: false, callStack: [], depth: 0, key: stateKey(startId, false, []) }];
   const visited = new Set([stateKey(startId, false, [])]);

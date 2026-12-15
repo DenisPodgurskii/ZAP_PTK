@@ -193,9 +193,10 @@ function buildSink(finding = {}) {
 function buildProof(finding = {}, observation = null) {
     const proof = toObject(finding.proof) || {}
     const evidence = toObject(finding?.evidence?.iast) || {}
+    const possibleSource = evidence?.detection?.details?.sourceAttribution === 'possible_equal_value'
     const primaryClass = toNonEmptyString(evidence.primaryClass)
     let mode = 'signal'
-    if (observation?.kind !== 'policy_signal' && observation?.acquisition !== 'sink_storage_snapshot' && (primaryClass === 'taint_flow' || primaryClass === 'hybrid')) {
+    if (!possibleSource && observation?.kind !== 'policy_signal' && !['sink_storage_snapshot', 'callsite_entailed_read'].includes(observation?.acquisition) && (primaryClass === 'taint_flow' || primaryClass === 'hybrid')) {
         mode = 'taint'
     }
     return {
@@ -203,7 +204,10 @@ function buildProof(finding = {}, observation = null) {
         payload: truncate(evidence.matched, 1024),
         proof: null,
         summary: truncate(
+            (possibleSource ? 'Equal value observed at the sink; source-to-sink flow is unverified.' : null)
+            ||
             (observation?.acquisition === 'sink_storage_snapshot' ? 'Inferred equality between current storage and sink input; application storage read was not observed.' : null)
+            || (observation?.acquisition === 'callsite_entailed_read' ? 'Captured code proves a storage bracket read before this synchronous eval; attacker control remains unknown.' : null)
             || proof.summary
             || finding.message
             || evidence.message
@@ -215,7 +219,7 @@ function buildProof(finding = {}, observation = null) {
     }
 }
 
-function buildRootSummary({ finding = {}, proof, source, sink }) {
+function buildRootSummary({ finding = {}, proof, source, sink, possibleSource = false }) {
     const base = truncate(
         proof?.summary
         || finding.ruleName
@@ -226,6 +230,7 @@ function buildRootSummary({ finding = {}, proof, source, sink }) {
     const sourceLabel = truncate(source?.label || source?.id, 256)
     const sinkLabel = truncate(sink?.label || sink?.id, 256)
     if (!base) return null
+    if (possibleSource) return truncate(`${base} Possible source ${sourceLabel || 'unknown'} at sink ${sinkLabel || 'unknown'}.`, 1024)
     if (!sourceLabel && !sinkLabel) return base
     if (sourceLabel && sinkLabel) {
         return truncate(`${base} from source ${sourceLabel} to sink ${sinkLabel}`, 1024)
@@ -272,11 +277,12 @@ export function toIastFinding(finding, { scanId, scanResult, wireSchema = null }
     if (observation?.kind === 'source_relationship' && (source.kind !== observation.sourceBinding.kind || selectedKey !== observation.sourceBinding.key)) {
         throw iastContractError('invalid_payload', 'IAST selected source disagrees with its observation binding')
     }
-    if (observation?.acquisition === 'sink_storage_snapshot' && !['info', 'low'].includes(String(finding.severity).toLowerCase())) {
+    if (['sink_storage_snapshot', 'callsite_entailed_read'].includes(observation?.acquisition) && !['info', 'low'].includes(String(finding.severity).toLowerCase())) {
         throw iastContractError('invalid_payload', 'Inferred storage observation exceeds Low severity')
     }
     const proof = buildProof(finding, observation)
-    const summary = buildRootSummary({ finding, proof, source, sink })
+    const possibleSource = evidence?.detection?.details?.sourceAttribution === 'possible_equal_value'
+    const summary = buildRootSummary({ finding, proof, source, sink, possibleSource })
 
     const method = location.method || toNonEmptyString(requestEntry?.method) || 'GET'
     const statusCode = toStatusCode(requestEntry?.status || requestEntry?.statusCode)

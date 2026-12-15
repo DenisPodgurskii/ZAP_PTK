@@ -54,6 +54,20 @@ function safeSastCollectionStage(error) {
     ? error.sastCollectionStage : 'unspecified'; } catch (_) { return 'unspecified'; }
 }
 
+function ownedRevalidated304SourceIndex(record, complete, used) {
+  if (record.response?.status !== 304 || !['Script', 'script'].includes(record.resourceType)
+    || record.sourceProvenance || typeof record.requestId !== 'string' || !record.requestId) return -1;
+  const scriptId = `revalidated:${record.requestId}:${record.hop || 0}`;
+  const identity = ['epoch', 'tabId', 'sessionId', 'frameId', 'documentId', 'loaderId',
+    'sessionGeneration', 'navigationGeneration', 'streamGeneration', 'requestId', 'hop',
+    'url', 'documentUrl', 'method', 'resourceType'];
+  return complete.findIndex((source, index) => !used.has(index)
+    && source.sourceProvenance === 'browser-resource-revalidation'
+    && source.scriptId === scriptId && source.response?.status === 304
+    && source.complete === true && source.body.length > 0
+    && identity.every(key => source[key] === record[key]));
+}
+
 function decodeSastHtmlEntities(value) {
   const named = {
     amp: "&",
@@ -649,7 +663,8 @@ export class ptk_sast {
       const { identity, records, incompleteCount, reason, unresolvedSourceReferences = [] } = batch.read();
       if (identity.epoch !== entry.lease.epoch || identity.captureId !== entry.lease.captureId
         || identity.tabId !== entry.tabId || identity.ownerId !== entry.ownerId) throw new Error('sast_source_owner_changed');
-      const complete = records.filter(record => !record.base64Encoded && typeof record.body === 'string');
+      const complete = records.filter(record => !record.base64Encoded && typeof record.body === 'string'
+        && !(record.response?.status === 304 && !record.sourceProvenance));
       const original = complete.find(record => ['Document', 'main_frame', 'sub_frame'].includes(record.resourceType));
       const originalType = original?.response?.mimeType || (Array.isArray(original?.response?.headers)
         ? original.response.headers.find(header => header.name?.toLowerCase() === 'content-type')?.value : '');
@@ -667,7 +682,17 @@ export class ptk_sast {
       const present = new Set(scripts.filter(script => script.src).map(script => script.src));
       const missing = new Set([...originalScripts.filter(script => script.src && !present.has(script.src)).map(script => script.src),
         ...unresolvedSourceReferences]);
-      const sourceGaps = incompleteCount + records.length - complete.length + missing.size + (!original ? 1 : 0);
+      // The empty 304 wire record and its current-document recovered source
+      // remain separate evidence. Count a gap only when that exact recovery is absent.
+      const pairedRecovered = new Set();
+      const recovered304 = records.reduce((count, record) => {
+        const index = ownedRevalidated304SourceIndex(record, complete, pairedRecovered);
+        if (index < 0) return count;
+        pairedRecovered.add(index);
+        return count + 1;
+      }, 0);
+      const sourceGaps = incompleteCount + records.length - complete.length - recovered304
+        + missing.size + (!original ? 1 : 0);
       if (reason === 'final' && incompleteCount) {
         throw new Error(`sast_captured_source_partial:${sourceGaps}`);
       }
@@ -815,7 +840,8 @@ export class ptk_sast {
     const resources = entry.lease.getResources({ capability: 'sources', documentId: identity.documentId, frameId: identity.frameId,
       sessionId: identity.sessionId, sessionGeneration: identity.sessionGeneration })
       .filter(record => (record.sessionId || '') === (identity.sessionId || ''));
-    const complete = resources.filter(record => record.complete === true && !record.base64Encoded && typeof record.body === 'string');
+    const complete = resources.filter(record => record.complete === true && !record.base64Encoded && typeof record.body === 'string'
+      && !(record.response?.status === 304 && !record.sourceProvenance));
     const original = complete.find(record => ['Document', 'main_frame', 'sub_frame'].includes(record.resourceType));
     const nativeScripts = complete.filter(record => ['Script', 'script'].includes(record.resourceType))
       .map(record => ({ src: record.url, code: record.body, capturedSource: true, truncated: false }));
@@ -833,7 +859,8 @@ export class ptk_sast {
     const present = new Set(nativeScripts.map(script => script.src));
     const outsideEpoch = entry.initialDocuments.has(this._nativeDocumentKey(identity));
     const missing = new Set([...originalScripts, ...payload.scripts].filter(script => script.src && !present.has(script.src)).map(script => script.src));
-    const gaps = entry.gaps.filter(gap => !gap.documentId || gap.documentId === identity.documentId && gap.frameId === identity.frameId);
+    const gaps = entry.gaps.filter(gap => gap.reason !== 'sast_push_unavailable'
+      && (!gap.documentId || gap.documentId === identity.documentId && gap.frameId === identity.frameId));
     // A current intermediate snapshot is not native acquisition closure. Keep
     // exact refs in the charged native obligation, while analysing available
     // originals now. Only captured bodies (not a later DOM omission) resolve it.

@@ -11,6 +11,24 @@ import {
     compileDashboardScanMacro,
     prepareDashboardScanMacro
 } from "./dashboardScanMacro.js"
+import { DAST_STRATEGY_CHOICES, DAST_PROFILE_CHOICES, DAST_BUILTIN_POLICIES } from "../../../background/common/manualScanOptions.js"
+import { PASSIVE_SCAN_OPTIONS } from "../../../background/common/passiveScanOptions.js"
+
+for (const { engine, choices } of Object.values(PASSIVE_SCAN_OPTIONS)) {
+    const select = document.getElementById(engine.toLowerCase() + '-scan-strategy')
+    select.replaceChildren(...choices.map(({ label, value }) => new Option(label, value)))
+}
+
+for (const [id, choices, initial] of [
+    ['dast-scan-strategy', DAST_STRATEGY_CHOICES, 'SMART'],
+    ['dast-safety-profile', DAST_PROFILE_CHOICES, 'safe'],
+    ['dast-scan-policy', DAST_BUILTIN_POLICIES, 'ACTIVE'],
+    ['dashboard_dast_autodiscovery_budget', DAST_PROFILE_CHOICES, 'safe']
+]) {
+    const select = document.getElementById(id)
+    select.replaceChildren(...Object.entries(choices).map(([value, label]) => new Option(label, value, value === initial, value === initial)))
+}
+
 const controller = new ptk_controller_index()
 const macro_controller = new ptk_controller_macro()
 const jwtHelper = new ptk_jwtHelper()
@@ -75,10 +93,7 @@ const DASHBOARD_POLICY_SELECTORS = Object.freeze({
     sast: '#sast-scan-policy'
 })
 const DASHBOARD_POLICY_BUILTIN_OPTIONS = Object.freeze({
-    dast: Object.freeze([
-        { value: 'RECON', label: 'Recon (system)' },
-        { value: 'ACTIVE', label: 'Active (system)' }
-    ]),
+    dast: Object.freeze(Object.entries(DAST_BUILTIN_POLICIES).map(([value, label]) => ({ value, label }))),
     iast: Object.freeze([
         { value: 'default:0', label: 'Default (system)' }
     ]),

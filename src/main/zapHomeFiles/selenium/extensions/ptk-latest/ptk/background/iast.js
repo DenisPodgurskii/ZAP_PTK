@@ -12,6 +12,7 @@ import {
 } from "./iast/modules/reporting.js"
 import { loadCanonicalRulepack } from "./common/moduleRegistry.js"
 import { captureIdentity } from './capture/captureStore.js'
+import { proveStorageBracketRead } from './iast/storageCallsiteProof.js'
 import { scanResultStore } from "./scanResultStore.js"
 import { normalizeEvidenceRefs } from "./analysis/evidenceRefs.js"
 import {
@@ -237,6 +238,22 @@ function buildIastAgentScriptRegistrationScope({ host = '', targetUrl = '' } = {
                 `https://${matchHost}/*`
             ]
         }
+}
+
+function buildFirefoxIastPortRegistrationScope(registrationScope) {
+    const patterns = registrationScope?.matches
+    if (!Array.isArray(patterns) || !patterns.length) return null
+    const matches = []
+    for (const pattern of patterns) {
+        try {
+            const parsed = new URL(pattern)
+            if (!parsed.port || !pattern.startsWith(parsed.origin)) return null
+            matches.push(`${parsed.protocol}//${parsed.hostname}${pattern.slice(parsed.origin.length)}`)
+        } catch (_) { return null }
+    }
+    // Firefox accepts ported match patterns but does not inject them. Its MV2
+    // includeGlobs filter keeps the exact port while matches omits that port.
+    return { matches, includeGlobs: [...patterns] }
 }
 
 function isIastNavigationUrlInScope(rawUrl = '', { host = '', targetUrl = '' } = {}) {
@@ -1161,6 +1178,8 @@ export class ptk_iast {
         this._missingPageCounter = 0
         this._persistTimer = null
         this._persistDebounceMs = 1000
+        this._persistWriteTail = Promise.resolve()
+        this._dirtyAnalysisScans = new WeakSet()
         this.exportChunkStore = new ExportChunkStore({ prefix: "iast" })
         this.importTransfers = new Map()
         this._iastBufferAckedIds = new Set()
@@ -1376,11 +1395,16 @@ export class ptk_iast {
         const allReasons = Array.from(new Set([...(current.reasons || []).filter(entry => entry !== 'document_receipts_pending'), code]))
         const reasons = allReasons.length > 16 ? [...allReasons.slice(0, 15), 'reason_capacity_exceeded'] : allReasons
         const amount = Number.isSafeInteger(count) && count >= 0 ? count : 1
+        const lossCount = Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.lossCount || 0) + amount)
+        const recordsRejected = Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.recordsRejected || 0) + (rejected ? amount : 0))
+        const changed = current.status !== 'partial'
+            || reasons.length !== (current.reasons || []).length
+            || reasons.some((entry, index) => entry !== current.reasons[index])
+            || lossCount !== (current.counters?.lossCount || 0)
+            || recordsRejected !== (current.counters?.recordsRejected || 0)
+        if (!changed) return true
         this.scanResult.scanCompleteness = { schemaVersion: 2, revision: Math.min(Number.MAX_SAFE_INTEGER, (current.revision || 0) + 1),
-            status: 'partial', reasons, counters: {
-                lossCount: Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.lossCount || 0) + amount),
-                recordsRejected: Math.min(Number.MAX_SAFE_INTEGER, (current.counters?.recordsRejected || 0) + (rejected ? amount : 0))
-            }, terminal: current.terminal === true }
+            status: 'partial', reasons, counters: { lossCount, recordsRejected }, terminal: current.terminal === true }
         this.updateScanResult()
         return true
     }
@@ -1511,17 +1535,24 @@ export class ptk_iast {
         } catch (_) { return false }
     }
 
-    _recordIastTerminalReply(tabId, reply, frameId = 0) {
+    _recordIastTerminalReply(tabId, reply, frameId = 0, terminalDocumentId = null) {
         const generation = reply?.context?.documentGeneration
         if (typeof generation !== 'string' || !generation || generation.length > 160 || reply?.state?.terminal !== true) return false
         const previous = Array.from(this._iastExpectedDocuments?.values() || []).find(entry =>
             entry.tabId === tabId && entry.frameId === frameId && entry.documentGeneration === generation)
-        const sender = { tab: { id: tabId }, frameId, ...(previous?.documentId ? { documentId: previous.documentId } : {}) }
+        if (terminalDocumentId && previous && previous.documentId !== terminalDocumentId) return false
+        const documentId = terminalDocumentId || previous?.documentId
+        const sender = { tab: { id: tabId }, frameId, ...(documentId ? { documentId } : {}) }
         // The response is from the current isolated top frame selected by the
         // extension, not a document ID or generation claimed by the page.
         const accepted = this._recordIastObservationState(reply.state, sender, reply, { currentDocumentVerified: true })
         if (reply.deliveryFailed === true) this.recordIastCompletenessGap('terminal_receipt_delivery_failed', 0)
         const current = previous?.receiptKey && this._iastObservationStates?.get(previous.receiptKey)
+        // An exact-document Stop can resolve after a later terminal revision
+        // already covered every observation from that same producer.
+        if (terminalDocumentId && current?.documentId === terminalDocumentId &&
+            Number.isSafeInteger(reply.state.revision) && current.revision > reply.state.revision &&
+            this._hasSettledIastDocumentReceipt(previous)) return true
         // The synchronous page snapshot may also have reached us through the
         // ordinary state channel before the clean response resolves.
         return accepted || !!(current && current.revision === reply.state.revision
@@ -1677,23 +1708,52 @@ export class ptk_iast {
         return true
     }
 
-    persistScanResult() {
-        const scanId = this.scanResult?.scanId || this.currentScanId
+    _markScanAnalysisDirty(scan = this.scanResult) {
+        if (!scan || typeof scan !== 'object') return
+        this._dirtyAnalysisScans ||= new WeakSet()
+        this._dirtyAnalysisScans.add(scan)
+    }
+
+    _refreshDirtyScanAnalysis(scan = this.scanResult) {
+        if (!scan || this.scanResult !== scan || !this._dirtyAnalysisScans?.has(scan)) return false
+        const previous = scan.analysis
+        scanResultStore._applyAnalysisSafe(scan, { force: true })
+        if (scan.analysis === previous) return false
+        this._dirtyAnalysisScans.delete(scan)
+        return true
+    }
+
+    persistScanResult(scan = this.scanResult) {
+        if (!scan || this.scanResult !== scan) return Promise.resolve()
+        const refreshed = this._refreshDirtyScanAnalysis(scan)
+        const scanId = scan.scanId || this.currentScanId
         const source = scanId ? scanResultStore.exportScanResult(scanId) : this.scanResult
         const cloned = this._cloneForStorage(source, { dropTabId: true }) || {}
         if (Array.isArray(cloned.rawFindings)) {
             delete cloned.rawFindings
         }
-        return ptk_storage.setItem(this.storageKey, cloned)
+        if (refreshed) this.broadcastScanUpdate()
+        // Keep writes ordered across scan replacement. An older in-flight write
+        // may finish, but a newer scan's snapshot must always be written last.
+        const write = (this._persistWriteTail || Promise.resolve()).then(() => {
+            if (this.scanResult !== scan) return
+            return ptk_storage.setItem(this.storageKey, cloned)
+        })
+        this._persistWriteTail = write.catch(() => {})
+        return write
     }
 
     _schedulePersistScanResult() {
         if (this._persistTimer) return
-        this._persistTimer = setTimeout(() => {
+        const scan = this.scanResult
+        const timer = setTimeout(() => {
+            if (this._persistTimer !== timer) return
             this._persistTimer = null
+            if (this.scanResult !== scan) return
             // Debounce storage writes to reduce MV2 overhead.
-            this.persistScanResult()
+            this.persistScanResult(scan)
         }, this._persistDebounceMs)
+        this._persistTimer = timer
     }
 
     _flushPersistScanResult() {
@@ -1716,7 +1776,8 @@ export class ptk_iast {
         }
     }
 
-    _getPublicScanResult() {
+    _getPublicScanResult({ refreshAnalysis = true } = {}) {
+        if (refreshAnalysis) this._refreshDirtyScanAnalysis(this.scanResult)
         const scanId = this.scanResult?.scanId || this.currentScanId
         const exported = scanId ? scanResultStore.exportScanResult(scanId) : this.scanResult
         const clone = this._cloneForStorage(exported, { dropTabId: true })
@@ -2355,7 +2416,8 @@ export class ptk_iast {
                 lastSenderTabId: senderTabId
             })
             try {
-                const findingDetails = await this._enrichFindingWithTokenOrigin(message.finding, senderTabId)
+                const enrichedDetails = await this._enrichFindingWithTokenOrigin(message.finding, senderTabId)
+                const findingDetails = await this._proveStorageReadCallsite(enrichedDetails, sender)
                 if (this.scanResult !== admittedScan || !this.isTrackedScanTab(senderTabId)) {
                     if (deliveryKey) deliveries.delete(deliveryKey)
                     return
@@ -3014,6 +3076,7 @@ export class ptk_iast {
         const scanId = this.scanResult?.scanId || this.currentScanId || null
         if (!scanId) return null
         try {
+            this._refreshDirtyScanAnalysis(this.scanResult)
             const payload = buildExportScanResult(scanId, {
                 target: message?.target || "download",
                 includeSecrets: message?.includeSecrets === true,
@@ -3102,6 +3165,7 @@ export class ptk_iast {
             return { success: false, json: { message: "No API key found" } }
         }
         let scanId = this.scanResult?.scanId || this.currentScanId || null
+        this._refreshDirtyScanAnalysis(this.scanResult)
         let exportedScan = scanId ? scanResultStore.exportScanResult(scanId) : this.scanResult
         if (!Array.isArray(exportedScan?.findings) || !exportedScan.findings.length) {
             const stored = await ptk_storage.getItem(this.storageKey) || {}
@@ -3394,11 +3458,19 @@ export class ptk_iast {
                 noise: computeIastNoiseTelemetry(this.scanResult)
             }
             this.broadcastScanUpdate()
-            const registered = await this.registerScript(this.scanResult.settings.iastScanStrategy || 'SMART', {
-                host: this.scanResult.host,
-                targetUrl: this.scanResult.targetUrl || zapTiming?.targetUrl || null
-            })
-            if (registered !== true) throw new Error('iast_document_start_registration_failed')
+            // The AI current-document executor stops on navigation and must not
+            // install hooks into future documents or other same-origin tabs.
+            // Late injection below retains its normal partial/unverified evidence.
+            if (effectiveOpts.currentDocumentOnly === true) {
+                this.iastScriptRegistrationReceipt = null
+                this.recordIastCompletenessGap('current_document_late_attachment', 0)
+            } else {
+                const registered = await this.registerScript(this.scanResult.settings.iastScanStrategy || 'SMART', {
+                    host: this.scanResult.host,
+                    targetUrl: this.scanResult.targetUrl || zapTiming?.targetUrl || null
+                })
+                if (registered !== true) throw new Error('iast_document_start_registration_failed')
+            }
             this.addListeners()
             // A ZAP-owned pre-navigation scan starts on ZAP's callback document.
             // The registered document-start entry observes the intended target;
@@ -3460,11 +3532,25 @@ export class ptk_iast {
             try {
                 if (await this._isRetiredSettledIastFrame(tabId, frameId)) return
                 if (this.scanResult !== admittedScan) return
-                const reply = await browser.tabs.sendMessage(tabId, {
-                    channel: "ptk_background_iast2content", type: "stop iast result"
-                }, { frameId })
+                const message = { channel: "ptk_background_iast2content", type: "stop iast result" }
+                const target = options.terminalDocumentId ? { documentId: options.terminalDocumentId } : { frameId }
+                let reply
+                if (options.terminalDocumentId && frameId !== 0) return
+                if (options.terminalDocumentId) {
+                    const timeout = Math.max(0, Math.min(5000, options.terminalTimeoutMs || 5000))
+                    const timeoutMarker = Symbol('iast_terminal_receipt_timeout')
+                    let timer
+                    try {
+                        reply = await Promise.race([browser.tabs.sendMessage(tabId, message, target),
+                            new Promise(resolve => { timer = setTimeout(() => resolve(timeoutMarker), timeout) })])
+                    } finally { clearTimeout(timer) }
+                    if (reply === timeoutMarker) {
+                        if (this.scanResult === admittedScan) this.recordIastCompletenessGap('terminal_receipt_timeout', 0)
+                        return
+                    }
+                } else reply = await browser.tabs.sendMessage(tabId, message, target)
                 if (this.scanResult !== admittedScan) return
-                if (!this._recordIastTerminalReply(tabId, reply, frameId)) {
+                if (!this._recordIastTerminalReply(tabId, reply, frameId, options.terminalDocumentId)) {
                     this.recordIastCompletenessGap('terminal_receipt_missing', 0)
                 }
             } catch (_) {
@@ -3516,6 +3602,7 @@ export class ptk_iast {
             if (stored) stored.finishedAt = finished
             this.scanResult.finishedAt = finished
         }
+        this._markScanAnalysisDirty(admittedScan)
         await this._flushPersistScanResult()
         if (this.scanResult === admittedScan) this.broadcastScanUpdate()
         if (captureError) throw captureError
@@ -3564,7 +3651,7 @@ export class ptk_iast {
             const observation = sanitizeIastObservation(evidence.observation)
             const primaryKey = evidence.sourceKey || evidence.primarySource?.key || evidence.sources?.[0]?.key || null
             if (observation.kind === 'source_relationship' && observation.sourceBinding.key !== primaryKey) throw new Error('invalid_iast_source_binding')
-            if (observation.acquisition === 'sink_storage_snapshot') {
+            if (['sink_storage_snapshot', 'callsite_entailed_read'].includes(observation.acquisition)) {
                 if (['high', 'critical', 'medium'].includes(prepared.finding.severity)) prepared.finding.severity = 'low'
                 evidence.primaryClass = 'observation'
                 evidence.sourceRole = 'observed'
@@ -3622,9 +3709,7 @@ export class ptk_iast {
                     sample: aggregation.sample
                 })
                 const runtimeEventChanged = this._syncRuntimeEventForFinding(existing)
-                if (runtimeEventChanged) {
-                    scanResultStore._applyAnalysisSafe(this.scanResult, { force: true })
-                }
+                this._markScanAnalysisDirty()
                 this._upsertPageFromFinding(existing)
                 this.updateScanResult()
                 this.broadcastScanDelta(existing)
@@ -3648,9 +3733,7 @@ export class ptk_iast {
             this._iastFindingAggregateIndex.set(aggregation.aggregateKey, prepared.finding)
         }
         const runtimeEventChanged = this._syncRuntimeEventForFinding(prepared.finding)
-        if (runtimeEventChanged) {
-            scanResultStore._applyAnalysisSafe(this.scanResult, { force: true })
-        }
+        this._markScanAnalysisDirty()
         this._upsertPageFromFinding(prepared.finding)
         this.updateScanResult()
         this.broadcastScanDelta(prepared.finding)
@@ -3705,7 +3788,7 @@ export class ptk_iast {
         if (!event.eventKey) return
         const changed = this._upsertRuntimeEvent(event)
         if (!changed) return
-        scanResultStore._applyAnalysisSafe(this.scanResult, { force: true })
+        this._markScanAnalysisDirty()
         this.updateScanResult()
         this.broadcastScanUpdate()
     }
@@ -4466,14 +4549,24 @@ export class ptk_iast {
     }
 
     broadcastScanUpdate() {
+        if (this._skipIastPopupBroadcast === undefined) {
+            let popup = null
+            try {
+                const manifest = browser.runtime.getManifest?.()
+                popup = manifest?.action?.default_popup || manifest?.browser_action?.default_popup || null
+            } catch (_) { /* Preserve existing broadcast when the package cannot be identified. */ }
+            this._skipIastPopupBroadcast = popup === 'ptk/automation/popup.html'
+        }
+        if (this._skipIastPopupBroadcast) return
         try {
+            const scanResult = this._getPublicScanResult({ refreshAnalysis: false })
             browser.runtime.sendMessage({
                 channel: "ptk_background_iast2popup",
                 type: "scan_update",
-                scanResult: this._getPublicScanResult(),
+                scanResult,
                 isScanRunning: this.isScanRunning,
                 rulepackSelection: this.isScanRunning
-                    ? buildIastRulepackSelectionFromScan(this._getPublicScanResult())
+                    ? buildIastRulepackSelectionFromScan(scanResult)
                     : getIastPortalSelection(),
                 policyState: getIastPortalPolicyState()
             }).catch(() => { })
@@ -4503,6 +4596,73 @@ export class ptk_iast {
         return this.captureLeases?.get(tabId)?.ownerId === ownerId
     }
 
+    async _proveStorageReadCallsite(details, sender) {
+        const observation = details?.observation
+        const tabId = sender?.tab?.id
+        if (observation?.acquisition !== 'sink_storage_snapshot'
+            || observation?.site?.kind !== 'code' || observation.site.operation !== 'code.eval'
+            || sender?.frameId !== 0 || typeof sender?.documentId !== 'string'
+            || !Number.isInteger(tabId) || !this.isTrackedScanTab(tabId)
+            || typeof browser?.webNavigation?.getFrame !== 'function') return details
+        const scan = this.scanResult, entry = this.captureLeases?.get(tabId), lease = entry?.lease
+        if (!scan || !lease || entry.ownerId !== `IAST:${scan.scanId}`) return details
+        const sameUrl = (left, right) => {
+            try {
+                const a = new URL(left), b = new URL(right)
+                a.hash = ''; b.hash = ''
+                return ['http:', 'https:'].includes(a.protocol) && a.href === b.href
+            } catch (_) { return false }
+        }
+        const nativeAndBrowserRoot = async () => {
+            const native = await lease.getVerifiedVisitRoot()
+            const browserRoot = await browser.webNavigation.getFrame({ tabId, frameId: 0 })
+            if (!native || native.tabId !== tabId || native.sessionId || !browserRoot
+                || browserRoot.documentId !== sender.documentId
+                || browserRoot.documentLifecycle && browserRoot.documentLifecycle !== 'active'
+                || browserRoot.parentFrameId !== -1
+                || !sameUrl(browserRoot.url, native.url) || !sameUrl(sender.url, browserRoot.url)) return null
+            const documents = lease.getDocuments()
+            if (documents.length !== 1 || documents[0].documentId !== native.documentId
+                || documents[0].frameId !== native.frameId
+                || documents[0].streamGeneration !== native.streamGeneration) return null
+            if (typeof lease.getSnapshot !== 'function' || lease.getSnapshot().active !== true) return null
+            return native
+        }
+        try {
+            const before = await nativeAndBrowserRoot()
+            if (!before) return details
+            // CDP loader IDs and WebExtension document IDs are different namespaces.
+            // Both independent current-root checks must remain stable through the lookup.
+            const resources = lease.getResources({ capability: 'sources', documentId: before.documentId,
+                frameId: before.frameId, sessionId: before.sessionId, sessionGeneration: before.sessionGeneration })
+            const candidates = resources
+                .filter(record => record.complete === true && !record.base64Encoded
+                    && typeof record.body === 'string' && sameUrl(record.url, observation.site.scriptUrl)
+                    && sameUrl(record.documentUrl || before.url, before.url)
+                    && record.navigationGeneration === before.navigationGeneration
+                    && ['Document', 'main_frame', 'sub_frame', 'Script', 'script'].includes(record.resourceType))
+            if (candidates.length !== 1) return details
+            const external = ['Script', 'script'].includes(candidates[0].resourceType)
+            const documents = external ? resources.filter(record => record.complete === true
+                && !record.base64Encoded && typeof record.body === 'string'
+                && ['Document', 'main_frame', 'sub_frame'].includes(record.resourceType)
+                && sameUrl(record.url, before.url)
+                && record.navigationGeneration === before.navigationGeneration) : []
+            if (external && documents.length !== 1) return details
+            const proof = await proveStorageBracketRead({ record: candidates[0], observation,
+                documentRecord: external ? documents[0] : undefined })
+            if (!proof) return details
+            const after = await nativeAndBrowserRoot()
+            if (!after || this.scanResult !== scan || this.captureLeases?.get(tabId) !== entry
+                || ['epoch', 'captureId', 'tabId', 'frameId', 'documentId', 'sessionGeneration',
+                    'navigationGeneration', 'streamGeneration', 'url'].some(field => before[field] !== after[field])) return details
+            return { ...details, observation: { ...observation, acquisition: 'callsite_entailed_read',
+                gradeAuthority: 'native_body_callsite_binding',
+                controlReason: 'Captured code proves a bracket read before this synchronous eval; attacker control is unknown.',
+                readProof: proof } }
+        } catch (_) { return details }
+    }
+
     async attachDevtoolsDebugger(tabId) {
         if (!this.browserCaptureManager) throw new Error('capture_manager_unavailable')
         this.captureLeases ||= new Map()
@@ -4515,8 +4675,11 @@ export class ptk_iast {
         entry.promise = this.browserCaptureManager.acquire({
             ownerId, tabId,
             scope: { targetUrl: scan.targetUrl, mode: this._captureScopeMode || 'origin' },
-            capabilities: ['network', 'authBodies'],
-            selectResource: (record, capability) => capability === 'authBodies' && this.isLikelyAuthEndpoint(record.url)
+            capabilities: ['network', 'authBodies', 'sources'],
+            selectResource: (record, capability) => capability === 'authBodies'
+                ? this.isLikelyAuthEndpoint(record.url)
+                : capability === 'sources' && ['Document', 'main_frame', 'sub_frame', 'Script', 'script'].includes(record.resourceType)
+                    && (() => { try { return new URL(record.url).origin === new URL(scan.targetUrl).origin } catch (_) { return false } })()
         }).then(lease => {
             if (this.captureLeases.get(tabId) !== entry || this.scanResult !== scan) {
                 return lease.release('replaced').then(() => { throw new Error('capture_owner_unavailable') })
@@ -4530,8 +4693,8 @@ export class ptk_iast {
                     const mimeType = record.response?.mimeType || record.mimeType || (Array.isArray(headers)
                         ? headers.find(header => String(header.name).toLowerCase() === 'content-type')?.value
                         : Object.entries(headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1])
-                    this.captureAuthResponseTokens({ tabId, requestId: record.requestId, url: record.url, mimeType, body: record.body, base64Encoded: record.base64Encoded })
-                    lease.consume(captureIdentity(record))
+                    if (this.isLikelyAuthEndpoint(record.url)) this.captureAuthResponseTokens({ tabId, requestId: record.requestId, url: record.url, mimeType, body: record.body, base64Encoded: record.base64Encoded })
+                    if (!['Document', 'main_frame', 'sub_frame', 'Script', 'script'].includes(record.resourceType)) lease.consume(captureIdentity(record))
                 } else if (event.type === 'request' || event.type === 'response') {
                     this.recordHttpEvent({ type: `devtools-http-${event.type}`, time: Date.now(), requestId: record.requestId,
                         url: record.url, method: record.request?.method || record.method, status: record.response?.status || record.statusCode,
@@ -4651,10 +4814,46 @@ export class ptk_iast {
                 return false
             }
 
+            const firefoxPortScope = worker?.isFirefox === true
+                ? buildFirefoxIastPortRegistrationScope(registrationScope)
+                : null
+            if (firefoxPortScope) {
+                if (!browser?.contentScripts?.register || !browser?.runtime?.getURL) {
+                    throw new Error('iast_exact_port_registration_unavailable')
+                }
+                let firefoxMajorVersion = 0
+                try {
+                    const browserInfo = await browser.runtime.getBrowserInfo?.()
+                    firefoxMajorVersion = Number.parseInt(String(browserInfo?.version || ''), 10) || 0
+                } catch (_) { }
+                const mainWorldSupported = firefoxMajorVersion >= 128
+                const nativeFiles = buildIastAgentScriptFiles(scanStrategy, true)
+                const scriptUrls = files.map(file => browser.runtime.getURL(file))
+                const contentScript = {
+                    ...firefoxPortScope,
+                    js: mainWorldSupported
+                        ? nativeFiles.map(file => ({ file: `/${file}` }))
+                        : [{ code: buildIastAgentScriptTagLoaderSource(scriptUrls, scanStrategy) }],
+                    runAt: 'document_start',
+                    allFrames: false,
+                    matchAboutBlank: false
+                }
+                if (mainWorldSupported) contentScript.world = 'MAIN'
+                this.firefoxIastContentScriptRegistration = await browser.contentScripts.register(contentScript)
+                this.iastScriptRegistrationReceipt = { scanId: this.scanResult?.scanId,
+                    ready: true, documentStart: true,
+                    branch: mainWorldSupported ? 'scripting-main' : 'mv2-script-loader',
+                    registeredAt: Date.now() }
+                return true
+            }
+
             if (browser?.scripting?.registerContentScripts) {
+                const nativeFiles = buildIastAgentScriptFiles(scanStrategy, true)
                 const contentScript = {
                     id: 'iast-agent',
-                    js: buildIastAgentScriptFiles(scanStrategy, true),
+                    js: worker?.isFirefox === true
+                        ? nativeFiles.map(file => `/${file}`)
+                        : nativeFiles,
                     matches: registrationScope.matches,
                     runAt: 'document_start',
                     world: 'MAIN',
@@ -4886,6 +5085,7 @@ export const __iastTestHooks = {
     buildDefaultIastRuntimeHealthTelemetry,
     buildIastAgentScriptFiles,
     buildIastAgentScriptRegistrationScope,
+    buildFirefoxIastPortRegistrationScope,
     isIastNavigationUrlInScope,
     shouldSkipZapCallbackAgentInjection,
     shouldReinjectIastAgentForTabUpdate,

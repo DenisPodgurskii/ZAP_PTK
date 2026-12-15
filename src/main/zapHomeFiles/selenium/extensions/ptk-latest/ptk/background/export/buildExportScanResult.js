@@ -134,6 +134,21 @@ function redactStructuredCredentials(root) {
     return root
 }
 
+function redactIastEvidenceJwts(findings) {
+    const pending = findings.map(finding => finding?.evidence?.iast)
+    const seen = new WeakSet()
+    while (pending.length) {
+        const value = pending.pop()
+        if (!value || typeof value !== "object" || seen.has(value)) continue
+        seen.add(value)
+        for (const key of Object.keys(value)) {
+            const entry = value[key]
+            if (typeof entry === "string") value[key] = entry.replace(JWT_REGEX, maskSecret)
+            else if (entry && typeof entry === "object") pending.push(entry)
+        }
+    }
+}
+
 export function redactSensitiveStrings(input) {
     if (typeof input !== "string") return input
     let value = input
@@ -1081,6 +1096,8 @@ export function sanitizeScanResult(scanResult, opts = {}) {
     const findings = Array.isArray(scanResult.findings) ? scanResult.findings : []
     findings.forEach(finding => sanitizeFinding(finding, opts))
     enrichFindingsForExport(findings)
+    // Analysis derives labels and keys from the enriched findings.
+    if (opts?.includeSecrets !== true) redactIastEvidenceJwts(findings)
     derivePagesForExport(scanResult)
     enrichGroupsForExport(scanResult)
     sanitizeRequests(scanResult.requests, opts)

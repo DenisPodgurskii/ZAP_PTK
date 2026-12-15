@@ -120,7 +120,9 @@
 
         return {
             ...(response.sessionLookup ? { sessionLookup: response.sessionLookup } : {}),
-            ...(Array.isArray(response.warnings) ? { warnings: response.warnings } : {})
+            ...(Array.isArray(response.warnings) ? { warnings: response.warnings } : {}),
+            ...(response.transportCause === 'extension_context_invalidated'
+                ? { transportCause: response.transportCause } : {})
         }
     }
 
@@ -394,7 +396,7 @@
                 if (options?.wait !== false) {
                     currentSessionId = null
                 }
-                return { ok: false, error: err.message, stats: { vulnsCount: 0, bySeverity: {} } }
+                return { ok: false, error: err.message, stats: { vulnsCount: 0, bySeverity: {} }, ...diagnosticExtras(err) }
             }
         },
 

@@ -4,7 +4,7 @@ export const IAST_WIRE_V1 = 'ptk-zap-iast-finding-v1'
 export const IAST_WIRE_V2 = 'ptk-zap-iast-finding-v2'
 export const IAST_WIRE_V3 = 'ptk-zap-iast-finding-v3'
 const GRADES = new Set(['substring', 'lexical_word_boundary', 'canonical_url_equality', 'primitive_fingerprint_equality', 'complete_value_equality', 'instrumented_propagation', 'object_identity'])
-const ACQUISITIONS = new Set(['instrumented_read', 'instrumented_write', 'initial_snapshot', 'sink_storage_snapshot', 'existing_other'])
+const ACQUISITIONS = new Set(['instrumented_read', 'instrumented_write', 'initial_snapshot', 'sink_storage_snapshot', 'callsite_entailed_read', 'existing_other'])
 const CONTROL = new Set(['observed', 'inferred', 'unknown', 'not_applicable'])
 
 export function iastContractError(code, message = code) {
@@ -35,12 +35,13 @@ function reasons(value) {
 }
 
 export function sanitizeIastObservation(value) {
-    object(value, ['schemaVersion', 'identityVersion', 'kind', 'operationId', 'acquisition', 'evidenceGrade', 'inheritedGrade', 'valueRelation', 'propagation', 'gradeAuthority', 'attackerControl', 'controlReason', 'site', 'completeness', 'sourceBinding'], ['schemaVersion', 'identityVersion', 'kind', 'operationId', 'acquisition', 'evidenceGrade', 'inheritedGrade', 'valueRelation', 'propagation', 'gradeAuthority', 'attackerControl', 'controlReason', 'site', 'completeness', 'sourceBinding'])
+    object(value, ['schemaVersion', 'identityVersion', 'kind', 'operationId', 'acquisition', 'evidenceGrade', 'inheritedGrade', 'valueRelation', 'propagation', 'gradeAuthority', 'attackerControl', 'controlReason', 'site', 'completeness', 'sourceBinding', 'readProof'], ['schemaVersion', 'identityVersion', 'kind', 'operationId', 'acquisition', 'evidenceGrade', 'inheritedGrade', 'valueRelation', 'propagation', 'gradeAuthority', 'attackerControl', 'controlReason', 'site', 'completeness', 'sourceBinding'])
     check(value.schemaVersion === 2 && value.identityVersion === 2)
     check(['source_relationship', 'policy_signal'].includes(value.kind))
     text(value.operationId, 128)
     check(ACQUISITIONS.has(value.acquisition) && CONTROL.has(value.attackerControl))
-    check(value.gradeAuthority === 'page_observed_untrusted')
+    const callsiteProof = value.acquisition === 'callsite_entailed_read'
+    check(value.gradeAuthority === (callsiteProof ? 'native_body_callsite_binding' : 'page_observed_untrusted'))
     text(value.controlReason, 160)
     const policy = value.kind === 'policy_signal'
     check(policy ? value.evidenceGrade === null && value.inheritedGrade === null && value.sourceBinding === null && value.attackerControl === 'not_applicable' && value.valueRelation === 'unavailable' : GRADES.has(value.evidenceGrade) && (value.inheritedGrade === null || GRADES.has(value.inheritedGrade)) && GRADES.has(value.valueRelation) && value.valueRelation !== 'instrumented_propagation')
@@ -55,6 +56,23 @@ export function sanitizeIastObservation(value) {
             && value.evidenceGrade === 'complete_value_equality' && value.valueRelation === 'complete_value_equality'
             && ['unknown', 'inferred'].includes(value.attackerControl))
     }
+    if (callsiteProof) {
+        check(!policy && ['localStorage', 'sessionStorage'].includes(value.sourceBinding.kind)
+            && value.sourceBinding.key.startsWith(`${value.sourceBinding.kind}:`)
+            && value.evidenceGrade === 'complete_value_equality'
+            && value.valueRelation === 'complete_value_equality'
+            && value.attackerControl === 'unknown' && value.propagation === null
+            && value.site?.kind === 'code' && value.site?.operation === 'code.eval')
+        object(value.readProof, ['kind', 'bodySha256', 'readLine', 'readColumn', 'sinkLine', 'sinkColumn'],
+            ['kind', 'bodySha256', 'readLine', 'readColumn', 'sinkLine', 'sinkColumn'])
+        check(value.readProof.kind === 'straight_line_classic'
+            && /^[a-f0-9]{64}$/.test(value.readProof.bodySha256)
+            && Number.isSafeInteger(value.readProof.readLine) && value.readProof.readLine >= 1
+            && Number.isSafeInteger(value.readProof.readColumn) && value.readProof.readColumn >= 1
+            && value.readProof.readLine < value.readProof.sinkLine
+            && value.readProof.sinkLine === value.site.line
+            && value.readProof.sinkColumn === value.site.column)
+    } else check(value.readProof === undefined)
     if (value.propagation !== null) {
         object(value.propagation, ['operation', 'inheritedGrade'], ['operation', 'inheritedGrade'])
         text(value.propagation.operation, 128)

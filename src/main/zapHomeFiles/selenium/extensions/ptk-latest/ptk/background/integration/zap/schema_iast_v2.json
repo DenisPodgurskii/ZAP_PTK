@@ -236,7 +236,7 @@
               "observation": {
                 "properties": {
                   "acquisition": {
-                    "const": "sink_storage_snapshot"
+                    "enum": ["sink_storage_snapshot", "callsite_entailed_read"]
                   }
                 }
               }
@@ -420,6 +420,7 @@
             "instrumented_write",
             "initial_snapshot",
             "sink_storage_snapshot",
+            "callsite_entailed_read",
             "existing_other"
           ]
         },
@@ -492,7 +493,20 @@
           ]
         },
         "gradeAuthority": {
-          "const": "page_observed_untrusted"
+          "enum": ["page_observed_untrusted", "native_body_callsite_binding"]
+        },
+        "readProof": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bodySha256", "readLine", "readColumn", "sinkLine", "sinkColumn"],
+          "properties": {
+            "kind": {"const": "straight_line_classic"},
+            "bodySha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "readLine": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "readColumn": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "sinkLine": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "sinkColumn": {"type": "integer", "minimum": 1, "maximum": 2147483647}
+          }
         },
         "attackerControl": {
           "enum": [
@@ -642,6 +656,24 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"acquisition": {"const": "callsite_entailed_read"}}},
+          "then": {
+            "required": ["readProof"],
+            "properties": {
+              "gradeAuthority": {"const": "native_body_callsite_binding"},
+              "attackerControl": {"const": "unknown"},
+              "evidenceGrade": {"const": "complete_value_equality"},
+              "valueRelation": {"const": "complete_value_equality"},
+              "propagation": {"type": "null"},
+              "site": {"properties": {"kind": {"const": "code"}, "operation": {"const": "code.eval"}}}
+            }
+          },
+          "else": {
+            "not": {"required": ["readProof"]},
+            "properties": {"gradeAuthority": {"const": "page_observed_untrusted"}}
+          }
+        },
         {
           "if": {
             "properties": {

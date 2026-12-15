@@ -92,11 +92,12 @@ function runtimeGetURL(path) {
     }
 }
 
-function sendRuntimeMessage(payload) {
+function sendRuntimeMessage(payload, onSynchronousError = null) {
     if (!runtime?.sendMessage) return Promise.resolve();
     try {
         return runtime.sendMessage(payload);
-    } catch (_) {
+    } catch (error) {
+        if (typeof onSynchronousError === 'function') onSynchronousError(error);
         return Promise.resolve();
     }
 }
