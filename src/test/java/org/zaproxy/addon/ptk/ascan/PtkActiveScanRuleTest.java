@@ -1,16 +1,14 @@
 package org.zaproxy.addon.ptk.ascan;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import org.apache.commons.httpclient.URI;
 import org.junit.jupiter.api.Test;
 import org.parosproxy.paros.core.scanner.Alert;
 import org.parosproxy.paros.core.scanner.Category;
-import org.zaproxy.addon.commonlib.PolicyTag;
 import org.zaproxy.zap.model.Context;
 import org.zaproxy.zap.model.StructuralNode;
 import org.zaproxy.zap.model.Target;
@@ -25,14 +23,7 @@ class PtkActiveScanRuleTest {
         assertEquals(Alert.RISK_INFO, rule.getRisk());
         assertEquals(0, rule.getCweId());
         assertEquals(0, rule.getWascId());
-        assertNotNull(rule.getAlertTags());
-        assertEquals(
-                Set.of(
-                        PolicyTag.DEV_FULL.getTag(),
-                        PolicyTag.QA_STD.getTag(),
-                        PolicyTag.QA_FULL.getTag(),
-                        PolicyTag.SEQUENCE.getTag()),
-                rule.getAlertTags().keySet());
+        assertEquals(Map.of(), rule.getAlertTags());
     }
 
     @Test
