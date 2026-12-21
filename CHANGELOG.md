@@ -3,6 +3,11 @@ All notable changes to this add-on will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+### Changed
+- The PTK active scan rule (230000) has the superset of the scan policy tags of the PTK DAST and IAST rules,
+  as it needs to be in a policy for any of them to be run.
+
 ## 0.12.0 - 2026-12-16
 ### Added
 - Support structured IAST v2/v3 finding imports and owner-bound publication acknowledgements.
