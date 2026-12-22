@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>PTK Test</title>
+</head>
+<body>
+<h1>PTK Test</h1>
+<p>A deliberately vulnerable page, which should cause PTK to raise SAST, IAST and DAST alerts.</p>
+<p><a href="index.html#/search?q=hello">Search</a></p>
+<div id="results"></div>
+<script>
+  // The hash route, e.g. #/search?q=hello
+  function getQuery() {
+    var hash = location.hash || '';
+    var idx = hash.indexOf('?');
+    if (idx < 0) {
+      return '';
+    }
+    return new URLSearchParams(hash.substring(idx + 1)).get('q') || '';
+  }
+
+  function render() {
+    var q = getQuery();
+    // DOM XSS: SAST dom-xss, IAST iast_dom_xss and DAST spa_dom_xss.
+    document.getElementById('results').innerHTML = 'Results for: ' + q;
+    // Cookie manipulation: SAST cookie-manipulation.
+    document.cookie = 'lastSearch=' + q;
+  }
+
+  window.addEventListener('hashchange', render);
+  render();
+</script>
+</body>
+</html>

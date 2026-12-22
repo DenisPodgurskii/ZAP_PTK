@@ -426,6 +426,7 @@ public final class PtkAlertHandler {
             Alert alert, PtkFinding finding, ExtensionAlert extAlert, boolean requireStoredId) {
         try {
             HttpMessage msg;
+            HistoryReference ref;
             String otherInfoNote;
 
             String requestRaw = finding.getRequest() != null ? finding.getRequest().getRaw() : null;
@@ -440,6 +441,21 @@ public final class PtkAlertHandler {
                 headBody = splitHeaderBody(responseRaw);
                 msg.setResponseHeader(headBody[0]);
                 msg.setResponseBody(headBody[1]);
+                String uriStr = msg.getRequestHeader().getURI().toString();
+                int fragmentOffset = uriStr.indexOf("%23");
+                if (fragmentOffset > 0) {
+                    // Strip URL fragment - fragments are client-side only and absent from Sites
+                    // Tree
+                    msg.getRequestHeader()
+                            .setURI(new URI(uriStr.substring(0, fragmentOffset), true));
+                }
+                // A message captured by PTK: the scanner type is neither passively scanned nor
+                // shown in the History tab.
+                ref =
+                        new HistoryReference(
+                                Model.getSingleton().getSession(),
+                                HistoryReference.TYPE_SCANNER,
+                                msg);
                 otherInfoNote = null;
             } else {
                 String url = finding.getUri();
@@ -454,8 +470,10 @@ public final class PtkAlertHandler {
                     LOGGER.error("PTK could not parse URL '{}': {}", url, e.getMessage());
                     return "rejected_invalid_url";
                 }
-                msg = findInSitesTree(uri);
-                if (msg != null) {
+                // Raise the alert on the existing message, rather than storing a copy of it.
+                ref = findInSitesTree(uri);
+                if (ref != null) {
+                    msg = ref.getHttpMessage();
                     otherInfoNote = Constant.messages.getString("ptk.alert.otherinfo.similar");
                 } else {
                     LOGGER.error(
@@ -473,17 +491,6 @@ public final class PtkAlertHandler {
                                 ? existing + "\n" + otherInfoNote
                                 : otherInfoNote);
             }
-            String uriStr = msg.getRequestHeader().getURI().toString();
-            int fragmentOffset = uriStr.indexOf("%23");
-            if (fragmentOffset > 0) {
-                // Strip URL fragment - fragments are client-side only and absent from Sites
-                // Tree
-                msg.getRequestHeader().setURI(new URI(uriStr.substring(0, fragmentOffset), true));
-            }
-
-            HistoryReference ref =
-                    new HistoryReference(
-                            Model.getSingleton().getSession(), HistoryReference.TYPE_SCANNER, msg);
             alert.setMessage(msg);
             extAlert.alertFound(alert, ref);
             // ExtensionAlert can swallow a database-write exception and return.
@@ -734,11 +741,11 @@ public final class PtkAlertHandler {
         }
     }
 
-    private static HttpMessage findInSitesTree(URI uri) {
+    private static HistoryReference findInSitesTree(URI uri) {
         try {
             var node = Model.getSingleton().getSession().getSiteTree().findNode(uri);
             if (node != null && node.getHistoryReference() != null) {
-                return node.getHistoryReference().getHttpMessage();
+                return node.getHistoryReference();
             }
         } catch (Exception e) {
             LOGGER.debug("PTK could not find '{}' in Sites Tree: {}", uri, e.getMessage());

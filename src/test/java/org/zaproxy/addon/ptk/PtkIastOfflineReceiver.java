@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.commons.httpclient.URI;
 import org.parosproxy.paros.Constant;
 import org.parosproxy.paros.control.Control;
 import org.parosproxy.paros.core.scanner.Alert;
@@ -24,6 +25,7 @@ import org.parosproxy.paros.extension.Extension;
 import org.parosproxy.paros.extension.ExtensionLoader;
 import org.parosproxy.paros.model.HistoryReference;
 import org.parosproxy.paros.model.Model;
+import org.parosproxy.paros.network.HttpMalformedHeaderException;
 import org.parosproxy.paros.network.HttpMessage;
 import org.zaproxy.zap.extension.alert.ExtensionAlert;
 import org.zaproxy.zap.utils.I18N;
@@ -81,6 +83,24 @@ public final class PtkIastOfflineReceiver implements AutoCloseable {
         return result;
     }
 
+    /**
+     * Adds a message for the given URL to the Sites tree, as if it had been proxied.
+     *
+     * @return the ID of the message's history reference
+     */
+    public int addSitesTreeMessage(String url) throws Exception {
+        HttpMessage message = new HttpMessage(new URI(url, true));
+        message.setResponseHeader("HTTP/1.1 200 OK\r\n\r\n");
+        HistoryReference ref =
+                new HistoryReference(model.getSession(), HistoryReference.TYPE_PROXIED, message);
+        model.getSession().getSiteTree().addPath(ref, message);
+        return ref.getHistoryId();
+    }
+
+    public int historyWrites() {
+        return history.writes;
+    }
+
     public void rejectRaises(boolean reject) {
         sink.reject = reject;
     }
@@ -107,14 +127,35 @@ public final class PtkIastOfflineReceiver implements AutoCloseable {
 
     private static final class History implements TableHistory {
         int writes;
+        private final java.util.Map<Integer, RecordHistory> records = new java.util.HashMap<>();
 
         @Override
         public RecordHistory write(long sessionId, int type, HttpMessage message) {
-            RecordHistory record = new RecordHistory();
-            record.setHistoryId(++writes);
-            record.setHistoryType(type);
-            record.setSessionId(sessionId);
-            return record;
+            try {
+                RecordHistory record =
+                        new RecordHistory(
+                                ++writes,
+                                type,
+                                sessionId,
+                                0,
+                                0,
+                                message.getRequestHeader().toString(),
+                                message.getRequestBody().getBytes(),
+                                message.getResponseHeader().toString(),
+                                message.getResponseBody().getBytes(),
+                                null,
+                                null,
+                                false);
+                records.put(writes, record);
+                return record;
+            } catch (HttpMalformedHeaderException e) {
+                // E.g. the Sites tree's parent nodes, which have no response.
+                RecordHistory record = new RecordHistory();
+                record.setHistoryId(writes);
+                record.setHistoryType(type);
+                record.setSessionId(sessionId);
+                return record;
+            }
         }
 
         public void databaseOpen(DatabaseServer server) {
@@ -122,7 +163,11 @@ public final class PtkIastOfflineReceiver implements AutoCloseable {
         }
 
         public RecordHistory read(int id) {
-            throw unexpected();
+            RecordHistory record = records.get(id);
+            if (record == null) {
+                throw unexpected();
+            }
+            return record;
         }
 
         public List<Integer> getHistoryIds(long id) {
@@ -325,6 +370,7 @@ public final class PtkIastOfflineReceiver implements AutoCloseable {
             stored.addProperty("evidence", alert.getEvidence());
             stored.addProperty("otherInfo", alert.getOtherInfo());
             stored.addProperty("historyId", history.getHistoryId());
+            stored.addProperty("historyType", history.getHistoryType());
             stored.addProperty(
                     "messageUri", alert.getMessage().getRequestHeader().getURI().toString());
             alerts.add(stored);

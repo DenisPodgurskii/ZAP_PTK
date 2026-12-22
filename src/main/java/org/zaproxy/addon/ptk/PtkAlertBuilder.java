@@ -42,6 +42,18 @@ public final class PtkAlertBuilder {
     /** Tag linking PTK alerts to the add-on documentation. */
     public static final String TAG_TOOL_PTK = "TOOL_PTK";
 
+    /**
+     * The maximum length of an alert's input vector, the size of the column in ZAP's database. An
+     * alert with a longer input vector is not stored.
+     */
+    static final int MAX_INPUT_VECTOR_LENGTH = 256;
+
+    /**
+     * The maximum length of an alert's parameter and attack, the size of their columns in ZAP's
+     * database. An alert with a longer parameter or attack is not stored.
+     */
+    static final int MAX_PARAM_ATTACK_LENGTH = 32768;
+
     /** URL for the TOOL_PTK tag. */
     public static final String TAG_TOOL_PTK_URL =
             "https://www.zaproxy.org/docs/desktop/addons/owasp-ptk/";
@@ -144,7 +156,8 @@ public final class PtkAlertBuilder {
                         .setReference(reference != null ? reference : "")
                         .setCweId(cweId)
                         .setUri(EXAMPLE_URI)
-                        .setAlertRef(alertRef);
+                        .setAlertRef(alertRef)
+                        .setSource(getAlertSource(engine));
         builder.setTags(tags);
         Alert baseAlert = builder.build();
         String engineLower = engine.toLowerCase(Locale.ROOT);
@@ -206,8 +219,8 @@ public final class PtkAlertBuilder {
         addRecommendedDefaultTag(tags, engine, finding.getModuleId(), lookupId, resources);
 
         String uri = finding.getUri() != null ? finding.getUri() : "about:blank";
-        String param = finding.getParam();
-        String attack = buildAttack(finding);
+        String param = limitLength(finding.getParam(), MAX_PARAM_ATTACK_LENGTH);
+        String attack = limitLength(buildAttack(finding), MAX_PARAM_ATTACK_LENGTH);
         String evidence = buildEvidence(finding);
         String otherInfo = buildOtherInfo(finding);
         String inputVector = buildInputVector(finding, engine);
@@ -227,12 +240,27 @@ public final class PtkAlertBuilder {
                         .setAttack(attack != null ? attack : "")
                         .setEvidence(evidence != null ? evidence : "")
                         .setOtherInfo(otherInfo != null ? otherInfo : "")
-                        .setAlertRef(alertRef);
+                        .setAlertRef(alertRef)
+                        .setSource(getAlertSource(engine));
         if (inputVector != null && !inputVector.isBlank()) {
             builder.setInputVector(inputVector);
         }
         builder.setTags(tags);
         return builder.build();
+    }
+
+    /**
+     * Returns the source of the alerts of the given engine: {@link Alert.Source#PASSIVE} for SAST,
+     * which only analyses what the browser loads (and is registered as a passive tool in the Global
+     * Scan Policy Manager), so that the alerts are treated like other passive alerts, e.g. by the
+     * Automation Framework passiveScan-wait alert tests. The other engines are left with {@link
+     * Alert.Source#UNKNOWN}, which ZAP stores as {@link Alert.Source#TOOL}.
+     *
+     * @param engine the engine name (SAST, IAST, DAST), may be {@code null}
+     * @return the alert source, never {@code null}
+     */
+    static Alert.Source getAlertSource(String engine) {
+        return "SAST".equalsIgnoreCase(engine) ? Alert.Source.PASSIVE : Alert.Source.UNKNOWN;
     }
 
     private static final class ModuleRuleInfo {
@@ -378,7 +406,18 @@ public final class PtkAlertBuilder {
         StringBuilder sb = new StringBuilder("PTK");
         if (!enginePart.isEmpty()) sb.append(" ").append(enginePart);
         if (!sourcePart.isEmpty()) sb.append(" ").append(sourcePart);
-        return sb.toString();
+        return limitLength(sb.toString(), MAX_INPUT_VECTOR_LENGTH);
+    }
+
+    private static String limitLength(String value, int maxLength) {
+        if (value == null || value.length() <= maxLength) {
+            return value;
+        }
+        int end = maxLength;
+        if (Character.isHighSurrogate(value.charAt(end - 1))) {
+            end--;
+        }
+        return value.substring(0, end);
     }
 
     private static String getSourceString(PtkFindingSourceSink source) {

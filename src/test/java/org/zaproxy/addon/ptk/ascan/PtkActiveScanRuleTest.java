@@ -5,10 +5,14 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.commons.httpclient.URI;
 import org.junit.jupiter.api.Test;
 import org.parosproxy.paros.core.scanner.Alert;
 import org.parosproxy.paros.core.scanner.Category;
+import org.zaproxy.addon.ptk.PtkResourcesLoader;
+import org.zaproxy.addon.ptk.model.ZapMappingDefinition;
 import org.zaproxy.zap.model.Context;
 import org.zaproxy.zap.model.StructuralNode;
 import org.zaproxy.zap.model.Target;
@@ -23,7 +27,28 @@ class PtkActiveScanRuleTest {
         assertEquals(Alert.RISK_INFO, rule.getRisk());
         assertEquals(0, rule.getCweId());
         assertEquals(0, rule.getWascId());
-        assertEquals(Map.of(), rule.getAlertTags());
+        assertEquals(
+                List.of("POLICY_DEV_FULL", "POLICY_QA_STD", "POLICY_QA_FULL", "POLICY_PENTEST"),
+                List.copyOf(rule.getAlertTags().keySet()));
+    }
+
+    @Test
+    void shouldHaveSupersetOfActivePtkRulePolicyTags() {
+        ZapMappingDefinition mapping = new PtkResourcesLoader().loadZapMapping();
+        Set<String> expected =
+                mapping.getEngines().stream()
+                        .filter(em -> !"SAST".equalsIgnoreCase(em.getEngine()))
+                        .flatMap(em -> em.getModuleMappings().stream())
+                        .filter(mm -> mm.getTags() != null)
+                        .flatMap(mm -> mm.getTags().stream())
+                        .filter(t -> t.startsWith("POLICY_"))
+                        .collect(Collectors.toSet());
+        assertEquals(expected, new PtkActiveScanRule().getAlertTags().keySet());
+    }
+
+    @Test
+    void shouldHaveNoPolicyTagsWithoutMapping() {
+        assertEquals(Map.of(), PtkActiveScanRule.getPolicyTags(null));
     }
 
     @Test

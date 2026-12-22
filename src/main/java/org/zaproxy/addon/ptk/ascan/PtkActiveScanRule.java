@@ -1,7 +1,12 @@
 package org.zaproxy.addon.ptk.ascan;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.Constant;
@@ -17,7 +22,12 @@ import org.zaproxy.addon.client.ExtensionClientIntegration;
 import org.zaproxy.addon.client.spider.ClientSpider;
 import org.zaproxy.addon.client.spider.ClientSpiderOptions;
 import org.zaproxy.addon.client.spider.ScanOptions;
+import org.zaproxy.addon.commonlib.PolicyTag;
 import org.zaproxy.addon.ptk.ExtensionPtk;
+import org.zaproxy.addon.ptk.PtkResourcesLoader;
+import org.zaproxy.addon.ptk.model.EngineMapping;
+import org.zaproxy.addon.ptk.model.ModuleRuleMapping;
+import org.zaproxy.addon.ptk.model.ZapMappingDefinition;
 import org.zaproxy.addon.ptk.options.PtkParam;
 import org.zaproxy.zap.model.Context;
 import org.zaproxy.zap.users.User;
@@ -35,6 +45,11 @@ public class PtkActiveScanRule extends AbstractHostPlugin {
     private static final String MESSAGE_PREFIX = "ptk.ascan.";
 
     private static final long POLL_INTERVAL_MS = 500L;
+
+    /** The PTK engines whose rules are run by this rule, as active scan rules. */
+    private static final Set<String> ACTIVE_ENGINES = Set.of("DAST", "IAST");
+
+    private static volatile Map<String, String> alertTags;
 
     @Override
     public int getId() {
@@ -83,8 +98,47 @@ public class PtkActiveScanRule extends AbstractHostPlugin {
 
     @Override
     public Map<String, String> getAlertTags() {
-        // The PTK modules have their own tags, defined in zap-mapping.json.
-        return Map.of();
+        Map<String, String> tags = alertTags;
+        if (tags == null) {
+            try {
+                tags = getPolicyTags(new PtkResourcesLoader().loadZapMapping());
+            } catch (Exception e) {
+                LOGGER.warn("Failed to load the PTK policy tags: {}", e.getMessage(), e);
+                tags = Map.of();
+            }
+            alertTags = tags;
+        }
+        return tags;
+    }
+
+    /**
+     * Returns the superset of the ZAP policy tags of the PTK active (DAST and IAST) rules. This
+     * rule runs all of them, so it has to be in every policy that any of them are in, otherwise
+     * those rules would never run.
+     *
+     * @param mapping the ZAP mapping
+     * @return the policy tags, in {@link PolicyTag} order, never {@code null}
+     */
+    static Map<String, String> getPolicyTags(ZapMappingDefinition mapping) {
+        if (mapping == null || mapping.getEngines() == null) {
+            return Map.of();
+        }
+        Set<String> used =
+                mapping.getEngines().stream()
+                        .filter(em -> em.getEngine() != null)
+                        .filter(em -> ACTIVE_ENGINES.contains(em.getEngine().toUpperCase()))
+                        .map(EngineMapping::getModuleMappings)
+                        .filter(mms -> mms != null)
+                        .flatMap(List::stream)
+                        .map(ModuleRuleMapping::getTags)
+                        .filter(t -> t != null)
+                        .flatMap(List::stream)
+                        .collect(Collectors.toSet());
+        Map<String, String> tags = new LinkedHashMap<>();
+        Stream.of(PolicyTag.values())
+                .filter(pt -> used.contains(pt.getTag()))
+                .forEach(pt -> tags.put(pt.getTag(), ""));
+        return Collections.unmodifiableMap(tags);
     }
 
     @Override

@@ -11,3 +11,6 @@ plugins {
 }
 
 rootProject.name = "ptk"
+
+// Test apps and integration tests for the add-on, not released.
+include("ptkTest")
