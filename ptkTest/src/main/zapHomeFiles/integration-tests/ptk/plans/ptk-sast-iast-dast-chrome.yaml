@@ -1,0 +1,71 @@
+---
+# Checks that PTK raises SAST alerts while the Client Spider explores the test app, and IAST and DAST
+# alerts when the PTK active scan rule (230000) is run against it.
+# Needs Chrome, ZAP to be run in dev mode (for the test app, http://localhost:9091/ptk/) and the
+# Automation Framework, Passive Scanner, Scripts and Graal.js add-ons.
+env:
+  contexts:
+    - name: "ptk"
+      urls:
+        - "http://localhost:9091/ptk/"
+      includePaths:
+        - "http://localhost:9091/ptk/.*"
+  parameters:
+    failOnError: true
+    failOnWarning: false
+    continueOnFailure: false
+    progressToStdout: true
+  vars: {}
+jobs:
+  - type: "spiderClient"
+    name: "client spider"
+    parameters:
+      context: "ptk"
+      url: "http://localhost:9091/ptk/"
+      browserId: "chrome-headless"
+      # Minutes, a safety cap in case the PTK browsers do not close.
+      maxDuration: 5
+  # The PTK SAST alerts have the passive source, so they can be checked with an alert test.
+  - type: "passiveScan-wait"
+    name: "check SAST alerts"
+    parameters:
+      maxDuration: 2
+    tests:
+      - type: "alert"
+        name: "PTK SAST cookie manipulation"
+        scanRuleId: 220001
+        action: "passIfPresent"
+        onFail: "error"
+  - type: "activeScan"
+    name: "PTK active scan rule"
+    parameters:
+      context: "ptk"
+      # Minutes, a safety cap in case the PTK browsers do not close.
+      maxScanDurationInMins: 15
+    policyDefinition:
+      defaultStrength: "medium"
+      defaultThreshold: "off"
+      rules:
+        - id: 230000
+          name: "OWASP PTK"
+          strength: "medium"
+          threshold: "medium"
+  # The activeScan job alert tests only see the alerts raised by the scan itself, PTK raises its own.
+  - type: "script"
+    name: "add IAST and DAST check"
+    parameters:
+      action: "add"
+      type: "standalone"
+      engine: "ECMAScript : Graal.js"
+      name: "ptk-iast-dast-check"
+      inline: |
+        var PtkAlertCheck = Java.type("org.zaproxy.addon.ptktest.PtkAlertCheck");
+        // IAST DOM XSS and DAST SPA hash-based DOM XSS.
+        print(PtkAlertCheck.check(210000, 200007));
+  - type: "script"
+    name: "check IAST and DAST alerts"
+    parameters:
+      action: "run"
+      type: "standalone"
+      name: "ptk-iast-dast-check"
+      failureLevel: "error"

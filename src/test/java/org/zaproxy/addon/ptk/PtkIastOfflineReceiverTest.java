@@ -9,6 +9,7 @@ import com.google.gson.JsonParser;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.Test;
+import org.parosproxy.paros.model.HistoryReference;
 
 class PtkIastOfflineReceiverTest {
     private static JsonObject fixture() throws Exception {
@@ -40,6 +41,45 @@ class PtkIastOfflineReceiverTest {
             assertEquals(result.get("ackJson"), retry.get("ackJson"));
             assertEquals(1, retry.getAsJsonArray("alerts").size());
             assertEquals(1, retry.get("historyWrites").getAsInt());
+        }
+    }
+
+    @Test
+    void capturedMessageIsStoredAsScannerMessage() throws Exception {
+        try (var receiver = new PtkIastOfflineReceiver()) {
+            var result = receiver.receive(fixture().toString());
+            assertEquals(1, result.get("historyWrites").getAsInt());
+            assertEquals(
+                    HistoryReference.TYPE_SCANNER,
+                    result.getAsJsonArray("alerts")
+                            .get(0)
+                            .getAsJsonObject()
+                            .get("historyType")
+                            .getAsInt());
+        }
+    }
+
+    @Test
+    void alertWithoutCapturedMessageIsRaisedOnSitesTreeMessage() throws Exception {
+        try (var receiver = new PtkIastOfflineReceiver()) {
+            int historyId = receiver.addSitesTreeMessage("https://app.test/dom/test");
+            var batch = fixture();
+            var finding =
+                    batch.getAsJsonObject("payload")
+                            .getAsJsonArray("findings")
+                            .get(0)
+                            .getAsJsonObject();
+            finding.remove("request");
+            finding.remove("response");
+            int historyWrites = receiver.historyWrites();
+
+            var result = receiver.receive(batch.toString());
+
+            var alert = result.getAsJsonArray("alerts").get(0).getAsJsonObject();
+            assertEquals(historyId, alert.get("historyId").getAsInt());
+            assertEquals(HistoryReference.TYPE_PROXIED, alert.get("historyType").getAsInt());
+            // No copy of the message is stored.
+            assertEquals(historyWrites, result.get("historyWrites").getAsInt());
         }
     }
 

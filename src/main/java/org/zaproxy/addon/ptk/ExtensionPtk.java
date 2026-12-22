@@ -624,10 +624,10 @@ final class PtkCloseContract {
             return false;
         }
         if (!sast.isEmpty()) {
-            return iast.isEmpty() && initiator == HttpSender.SPIDER_INITIATOR;
+            return iast.isEmpty() && initiator == HttpSender.CLIENT_SPIDER_INITIATOR;
         }
         return !iast.isEmpty()
-                && (initiator == HttpSender.SPIDER_INITIATOR
+                && (initiator == HttpSender.CLIENT_SPIDER_INITIATOR
                         || initiator == HttpSender.ACTIVE_SCANNER_INITIATOR);
     }
 
@@ -869,6 +869,13 @@ public class ExtensionPtk extends ExtensionAdaptor
     private final Map<String, String> lastCloseDecisionByZapId = new ConcurrentHashMap<>();
     private final Map<String, Long> closeDecisionAttemptedByZapId = new ConcurrentHashMap<>();
     private final Map<String, String> sessionIdByZapId = new ConcurrentHashMap<>();
+
+    /**
+     * The zapids of the browsers launched without the PTK browser extension, which PTK ignores
+     * (e.g. it does not wait for PTK to finish before they close).
+     */
+    private final Set<String> nonPtkZapIds = ConcurrentHashMap.newKeySet();
+
     private final Map<String, String> targetUrlByZapId = new ConcurrentHashMap<>();
     private final Map<String, String> browserCoverageTargetUrlByZapId = new ConcurrentHashMap<>();
     private final Map<String, String> zapIdByWebDriverSessionId = new ConcurrentHashMap<>();
@@ -1744,7 +1751,17 @@ public class ExtensionPtk extends ExtensionAdaptor
         return new ClientCallBackImplementor.ClientCallBackContext(
                 EngineRunLocation.ACTIVE_SCAN_RULE.name().equals(phase)
                         ? HttpSender.ACTIVE_SCANNER_INITIATOR
-                        : HttpSender.SPIDER_INITIATOR);
+                        : HttpSender.CLIENT_SPIDER_INITIATOR);
+    }
+
+    /**
+     * Returns where the PTK engines run for a browser with the given initiator: the PTK active scan
+     * rule for {@link HttpSender#ACTIVE_SCANNER_INITIATOR}, otherwise the Client Spider.
+     */
+    static EngineRunLocation getRunLocation(int initiator) {
+        return initiator == HttpSender.ACTIVE_SCANNER_INITIATOR
+                ? EngineRunLocation.ACTIVE_SCAN_RULE
+                : EngineRunLocation.CLIENT_SPIDER;
     }
 
     static boolean requireBrowserCaptureOwner(
@@ -1767,6 +1784,17 @@ public class ExtensionPtk extends ExtensionAdaptor
         Set<String> result = new LinkedHashSet<>();
         for (Object item : list) if (!result.add((String) item)) return null;
         return Set.of("network", "sources").containsAll(result) ? Set.copyOf(result) : null;
+    }
+
+    /**
+     * Tells whether or not the PTK browser extension is enabled, in the Selenium options, for the
+     * given browser. If it is not then a browser launched by ZAP will not run PTK.
+     */
+    boolean isPtkBrowserExtensionEnabled(String browserId) {
+        SeleniumOptions options =
+                Model.getSingleton().getOptionsParam().getParamSet(SeleniumOptions.class);
+        return options != null
+                && isBrowserCaptureExtensionEnabled(options.getBrowserExtensions(), browserId);
     }
 
     static boolean isBrowserCaptureExtensionEnabled(
@@ -1884,10 +1912,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                 LOGGER.debug("PTK /ptk/config cache hit after lock");
                 return cachedConfigJson;
             }
-            EngineRunLocation currentContext =
-                    cbContext.initiator() == HttpSender.ACTIVE_SCANNER_INITIATOR
-                            ? EngineRunLocation.ACTIVE_SCAN_RULE
-                            : EngineRunLocation.CLIENT_SPIDER;
+            EngineRunLocation currentContext = getRunLocation(cbContext.initiator());
             Map<String, PtkModulesDefinition> config =
                     PtkConfigFilter.filter(resources, param, currentContext);
 
@@ -1895,7 +1920,7 @@ public class ExtensionPtk extends ExtensionAdaptor
             // for this context (covers the CLIENT_SPIDER run-location case).
             boolean zapAutomationEnabled =
                     param.isAutomatedScanningEnabled()
-                            || (cbContext.initiator() == HttpSender.ACTIVE_SCANNER_INITIATOR
+                            || (currentContext == EngineRunLocation.ACTIVE_SCAN_RULE
                                     && param.isActiveScanRuleEnabled())
                             || !config.isEmpty();
             String mode = zapAutomationEnabled ? "auto" : "manual";
@@ -4634,10 +4659,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                     String captureId = getStringField(data, "captureId");
                     String route = browserCaptureCallbackRoute(uri, true);
                     String action = getStringField(data, "action");
-                    EngineRunLocation location =
-                            cbContext.initiator() == HttpSender.ACTIVE_SCANNER_INITIATOR
-                                    ? EngineRunLocation.ACTIVE_SCAN_RULE
-                                    : EngineRunLocation.CLIENT_SPIDER;
+                    EngineRunLocation location = getRunLocation(cbContext.initiator());
                     boolean ownerMatches =
                             zapid != null
                                     && browserid != null
@@ -4760,8 +4782,8 @@ public class ExtensionPtk extends ExtensionAdaptor
                 boolean zapAutomationEnabled =
                         !manualUnowned
                                 && (getParam().isAutomatedScanningEnabled()
-                                        || (cbContext.initiator()
-                                                        == HttpSender.ACTIVE_SCANNER_INITIATOR
+                                        || (getRunLocation(cbContext.initiator())
+                                                        == EngineRunLocation.ACTIVE_SCAN_RULE
                                                 && getParam().isActiveScanRuleEnabled()));
                 rememberConfigMode(zapid, zapAutomationEnabled);
                 markCallbackStart(zapid);
@@ -5329,13 +5351,21 @@ public class ExtensionPtk extends ExtensionAdaptor
                         redactZapCallbackUrlForLog(currentUrl));
                 return;
             }
+            if (!isPtkBrowserExtensionEnabled(browserid)) {
+                // The ZAP browser extension (zapid) is not evidence of PTK: the client add-on
+                // notifies every callback implementor of every browser it launches.
+                nonPtkZapIds.add(zapid);
+                LOGGER.debug(
+                        "PTK browserLaunched without the PTK extension, ignoring zapid={} browserid={}",
+                        zapid,
+                        browserid);
+                return;
+            }
+            nonPtkZapIds.remove(zapid);
 
             String captureRoute = browserCaptureCallbackRoute(currentUrl, false);
             if (!captureRoute.isBlank() && browserid != null && !browserid.isBlank()) {
-                EngineRunLocation capturePhase =
-                        ssutils.getRequester() == HttpSender.ACTIVE_SCANNER_INITIATOR
-                                ? EngineRunLocation.ACTIVE_SCAN_RULE
-                                : EngineRunLocation.CLIENT_SPIDER;
+                EngineRunLocation capturePhase = getRunLocation(ssutils.getRequester());
                 browserCaptureReadiness.bindBrowser(
                         captureRoute, zapid, browserid, capturePhase.name());
             }
@@ -5409,10 +5439,7 @@ public class ExtensionPtk extends ExtensionAdaptor
                     options != null
                             && isBrowserCaptureExtensionEnabled(
                                     options.getBrowserExtensions(), utils.getBrowserId());
-            EngineRunLocation location =
-                    utils.getRequester() == HttpSender.ACTIVE_SCANNER_INITIATOR
-                            ? EngineRunLocation.ACTIVE_SCAN_RULE
-                            : EngineRunLocation.CLIENT_SPIDER;
+            EngineRunLocation location = getRunLocation(utils.getRequester());
             Set<String> required =
                     configuredBrowserCaptureCapabilities(
                             PtkConfigFilter.filter(getLoadedResources(), getParam(), location));
@@ -5805,6 +5832,9 @@ public class ExtensionPtk extends ExtensionAdaptor
                 return;
             }
             String zapid = ccbutils.getUuid().toString();
+            if (nonPtkZapIds.contains(zapid)) {
+                return;
+            }
             startGate.browserReady(zapid);
             LOGGER.info("PTK start gate zapid={} browser ready, releasing PTK to start", zapid);
         }
@@ -5819,6 +5849,11 @@ public class ExtensionPtk extends ExtensionAdaptor
                 return;
             }
             String zapid = ccbutils.getUuid().toString();
+            if (nonPtkZapIds.remove(zapid)) {
+                LOGGER.debug(
+                        "PTK browserClosing without the PTK extension, ignoring zapid={}", zapid);
+                return;
+            }
             String driverZapId = getCloseCallbackZapId(ccbutils);
             if (!zapid.equals(driverZapId)) {
                 logContractPhase(

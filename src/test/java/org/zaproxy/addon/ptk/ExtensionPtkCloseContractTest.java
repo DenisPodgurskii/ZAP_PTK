@@ -827,7 +827,7 @@ class ExtensionPtkCloseContractTest {
         config.put(engine, Map.of("modules", List.of("fixture")));
         int initiator =
                 "sast".equals(engine)
-                        ? HttpSender.SPIDER_INITIATOR
+                        ? HttpSender.CLIENT_SPIDER_INITIATOR
                         : HttpSender.ACTIVE_SCANNER_INITIATOR;
         state.rememberPassiveOnlyConfig(
                 PtkCloseContract.isPassiveOnlyAutoConfig(config, initiator));
@@ -869,7 +869,9 @@ class ExtensionPtkCloseContractTest {
         config.put("iast", Map.of("modules", List.of("fixture")));
         config.put("dast", Map.of());
         int active = HttpSender.ACTIVE_SCANNER_INITIATOR;
-        assertTrue(PtkCloseContract.isPassiveOnlyAutoConfig(config, HttpSender.SPIDER_INITIATOR));
+        assertTrue(
+                PtkCloseContract.isPassiveOnlyAutoConfig(
+                        config, HttpSender.CLIENT_SPIDER_INITIATOR));
         assertFalse(PtkCloseContract.isPassiveOnlyAutoConfig(config, -1));
 
         PtkZapSessionState state = new PtkZapSessionState("zap-config-scope");
@@ -903,7 +905,8 @@ class ExtensionPtkCloseContractTest {
                         "dast",
                         Map.of("modules", List.of("dast")));
         assertFalse(
-                PtkCloseContract.isMixedIastDastAutoConfig(config, HttpSender.SPIDER_INITIATOR));
+                PtkCloseContract.isMixedIastDastAutoConfig(
+                        config, HttpSender.CLIENT_SPIDER_INITIATOR));
         state.rememberMixedIastDastConfig(
                 PtkCloseContract.isMixedIastDastAutoConfig(
                         config, HttpSender.ACTIVE_SCANNER_INITIATOR),
@@ -1473,6 +1476,59 @@ class ExtensionPtkCloseContractTest {
         assertTrue(state.snapshot().isV2ReleaseIncomplete());
     }
 
+    @Test
+    void browserWithoutPtkExtensionIsIgnoredOnLaunchAndClose() throws Exception {
+        AtomicInteger extensionChecks = new AtomicInteger();
+        ExtensionPtk extension =
+                new ExtensionPtk() {
+                    @Override
+                    boolean isPtkBrowserExtensionEnabled(String browserId) {
+                        extensionChecks.incrementAndGet();
+                        return false;
+                    }
+                };
+        ExtensionPtk.CallBackImplementor callback = extension.new CallBackImplementor();
+        UUID uuid = UUID.randomUUID();
+        String zapid = uuid.toString();
+        RemoteWebDriver driver =
+                new RemoteWebDriver() {
+                    @Override
+                    public SessionId getSessionId() {
+                        return new SessionId("non-ptk-browser");
+                    }
+
+                    @Override
+                    public String getCurrentUrl() {
+                        return "http://localhost:8080/zapCallBackUrl/123?zapid=" + zapid;
+                    }
+                };
+        var ssutils =
+                new SeleniumScriptUtils(
+                        driver, HttpSender.CLIENT_SPIDER_INITIATOR, "firefox-headless", "", 0);
+
+        callback.browserLaunched(ssutils);
+
+        assertEquals(1, extensionChecks.get());
+        assertNull(extension.getZapIdForWebDriver(driver));
+
+        // The close must not wait for PTK progress that will never come.
+        extension.rememberWebDriverZapId(driver, zapid);
+        long start = System.currentTimeMillis();
+        callback.browserClosing(new ClientCallBackUtils(ssutils, uuid), start);
+
+        assertTrue(
+                System.currentTimeMillis() - start < PtkCloseContract.BROWSER_CLOSE_WAIT_SLICE_MS);
+        assertNull(sessionStateByZapId(extension).get(zapid));
+        assertTrue(nonPtkZapIds(extension).isEmpty());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Set<String> nonPtkZapIds(ExtensionPtk extension) throws Exception {
+        Field field = ExtensionPtk.class.getDeclaredField("nonPtkZapIds");
+        field.setAccessible(true);
+        return (Set<String>) field.get(extension);
+    }
+
     private static ClientCallBackUtils closeCallback(UUID zapid, String webDriverSession) {
         RemoteWebDriver driver =
                 new RemoteWebDriver() {
@@ -1493,7 +1549,7 @@ class ExtensionPtkCloseContractTest {
                 };
         return new ClientCallBackUtils(
                 new SeleniumScriptUtils(
-                        driver, HttpSender.SPIDER_INITIATOR, "edge-headless", "", 0),
+                        driver, HttpSender.CLIENT_SPIDER_INITIATOR, "edge-headless", "", 0),
                 zapid);
     }
 

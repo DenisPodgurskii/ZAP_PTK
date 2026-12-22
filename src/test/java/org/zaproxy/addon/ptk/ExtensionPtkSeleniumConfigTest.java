@@ -21,6 +21,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.openqa.selenium.WebDriver;
 import org.parosproxy.paros.network.HttpSender;
 import org.zaproxy.addon.client.ClientCallBackImplementor.ClientCallBackContext;
+import org.zaproxy.addon.ptk.options.EngineRunLocation;
 import org.zaproxy.zap.extension.selenium.Browser;
 import org.zaproxy.zap.extension.selenium.BrowserExtension;
 
@@ -40,7 +41,7 @@ class ExtensionPtkSeleniumConfigTest {
                         .initiator());
         assertTrue(registry.bindBrowser(route, "spider", "firefox", "CLIENT_SPIDER"));
         assertEquals(
-                HttpSender.SPIDER_INITIATOR,
+                HttpSender.CLIENT_SPIDER_INITIATOR,
                 ExtensionPtk.browserCaptureConfigContext(
                                 registry,
                                 configUrl,
@@ -62,6 +63,17 @@ class ExtensionPtkSeleniumConfigTest {
                         "active",
                         new ClientCallBackContext(-1),
                         true));
+    }
+
+    @Test
+    void runLocationIsActiveScanRuleOnlyForActiveScannerInitiator() {
+        assertEquals(
+                EngineRunLocation.ACTIVE_SCAN_RULE,
+                ExtensionPtk.getRunLocation(HttpSender.ACTIVE_SCANNER_INITIATOR));
+        assertEquals(
+                EngineRunLocation.CLIENT_SPIDER,
+                ExtensionPtk.getRunLocation(HttpSender.CLIENT_SPIDER_INITIATOR));
+        assertEquals(EngineRunLocation.CLIENT_SPIDER, ExtensionPtk.getRunLocation(-1));
     }
 
     @Test

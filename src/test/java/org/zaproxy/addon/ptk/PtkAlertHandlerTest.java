@@ -25,6 +25,8 @@ import org.zaproxy.addon.commonlib.PolicyTag;
 import org.zaproxy.addon.ptk.model.PtkFinding;
 import org.zaproxy.addon.ptk.model.PtkFindingBatch;
 import org.zaproxy.addon.ptk.model.PtkFindingLocation;
+import org.zaproxy.addon.ptk.model.PtkFindingProof;
+import org.zaproxy.addon.ptk.model.PtkFindingSourceSink;
 
 /**
  * Tests for PTK alert handling using the temp-example JSON files. Verifies parsing, mapping to ZAP
@@ -153,6 +155,122 @@ class PtkAlertHandlerTest {
                 PtkAlertBuilder.TAG_TOOL_PTK_PASSIVE_DEFAULT_URL,
                 tags.get(PtkAlertBuilder.TAG_TOOL_PTK_PASSIVE_DEFAULT));
         assertNull(tags.get(PtkAlertBuilder.TAG_TOOL_PTK_ACTIVE_DEFAULT));
+    }
+
+    @Test
+    void sastFindingAlertHasPassiveSource() {
+        assumeResourcesLoaded();
+        PtkFinding finding =
+                loadBatch(SAST_EXAMPLE).getFindings().stream()
+                        .filter(f -> "dom-xss".equals(f.getModuleId()))
+                        .findFirst()
+                        .orElseThrow();
+
+        Alert alert = PtkAlertBuilder.buildFromFinding(finding, "SAST", mapper, resources);
+
+        assertEquals(Alert.Source.PASSIVE, alert.getSource());
+    }
+
+    @Test
+    void dastFindingAlertHasUnknownSource() {
+        assumeResourcesLoaded();
+        PtkFinding finding =
+                loadBatch(DAST_EXAMPLE).getFindings().stream()
+                        .filter(f -> "headers".equals(f.getModuleId()))
+                        .findFirst()
+                        .orElseThrow();
+
+        Alert alert = PtkAlertBuilder.buildFromFinding(finding, "DAST", mapper, resources);
+
+        assertEquals(Alert.Source.UNKNOWN, alert.getSource());
+    }
+
+    @Test
+    void longSourceLabelInputVectorIsTruncatedToColumnSize() {
+        assumeResourcesLoaded();
+        PtkFinding finding =
+                loadBatch(SAST_EXAMPLE).getFindings().stream()
+                        .filter(f -> "dom-xss".equals(f.getModuleId()))
+                        .findFirst()
+                        .orElseThrow();
+        String label = "document.getElementById('results').innerHTML = q;".repeat(20);
+        finding.setSource(new PtkFindingSourceSink(null, label, null, null, null, null));
+
+        Alert alert = PtkAlertBuilder.buildFromFinding(finding, "SAST", mapper, resources);
+
+        assertEquals(PtkAlertBuilder.MAX_INPUT_VECTOR_LENGTH, alert.getInputVector().length());
+        assertEquals(
+                ("PTK SAST " + label).substring(0, PtkAlertBuilder.MAX_INPUT_VECTOR_LENGTH),
+                alert.getInputVector());
+    }
+
+    @Test
+    void longParamAndAttackAreTruncatedToColumnSize() {
+        assumeResourcesLoaded();
+        PtkFinding finding =
+                loadBatch(SAST_EXAMPLE).getFindings().stream()
+                        .filter(f -> "dom-xss".equals(f.getModuleId()))
+                        .findFirst()
+                        .orElseThrow();
+        String param = "p".repeat(PtkAlertBuilder.MAX_PARAM_ATTACK_LENGTH + 100);
+        String payload = "<script>".repeat(5000);
+        PtkFindingLocation location = new PtkFindingLocation();
+        location.setParam(param);
+        finding.setLocation(location);
+        PtkFindingProof proof = new PtkFindingProof();
+        proof.setPayload(payload);
+        finding.setProof(proof);
+
+        Alert alert = PtkAlertBuilder.buildFromFinding(finding, "SAST", mapper, resources);
+
+        assertEquals(param.substring(0, PtkAlertBuilder.MAX_PARAM_ATTACK_LENGTH), alert.getParam());
+        assertEquals(
+                payload.substring(0, PtkAlertBuilder.MAX_PARAM_ATTACK_LENGTH), alert.getAttack());
+    }
+
+    @Test
+    void shortParamAndAttackAreNotTruncated() {
+        assumeResourcesLoaded();
+        PtkFinding finding =
+                loadBatch(SAST_EXAMPLE).getFindings().stream()
+                        .filter(f -> "dom-xss".equals(f.getModuleId()))
+                        .findFirst()
+                        .orElseThrow();
+        PtkFindingLocation location = new PtkFindingLocation();
+        location.setParam("q");
+        finding.setLocation(location);
+        PtkFindingProof proof = new PtkFindingProof();
+        proof.setPayload("<img src=x onerror=alert(1)>");
+        finding.setProof(proof);
+
+        Alert alert = PtkAlertBuilder.buildFromFinding(finding, "SAST", mapper, resources);
+
+        assertEquals("q", alert.getParam());
+        assertEquals("<img src=x onerror=alert(1)>", alert.getAttack());
+    }
+
+    @Test
+    void shortSourceLabelInputVectorIsNotTruncated() {
+        assumeResourcesLoaded();
+        PtkFinding finding =
+                loadBatch(SAST_EXAMPLE).getFindings().stream()
+                        .filter(f -> "dom-xss".equals(f.getModuleId()))
+                        .findFirst()
+                        .orElseThrow();
+        finding.setSource(new PtkFindingSourceSink(null, "location.hash", null, null, null, null));
+
+        Alert alert = PtkAlertBuilder.buildFromFinding(finding, "SAST", mapper, resources);
+
+        assertEquals("PTK SAST location.hash", alert.getInputVector());
+    }
+
+    @Test
+    void alertSourceIsPassiveOnlyForSast() {
+        assertEquals(Alert.Source.PASSIVE, PtkAlertBuilder.getAlertSource("SAST"));
+        assertEquals(Alert.Source.PASSIVE, PtkAlertBuilder.getAlertSource("sast"));
+        assertEquals(Alert.Source.UNKNOWN, PtkAlertBuilder.getAlertSource("IAST"));
+        assertEquals(Alert.Source.UNKNOWN, PtkAlertBuilder.getAlertSource("DAST"));
+        assertEquals(Alert.Source.UNKNOWN, PtkAlertBuilder.getAlertSource(null));
     }
 
     @Test
