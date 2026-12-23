@@ -54,6 +54,26 @@ class PtkAlertHandlerTest {
         assertTrue(PtkAlertHandler.hasStoredAlertId(alert));
     }
 
+    @Test
+    void fragmentIsStrippedFromRequestLine() {
+        String header = "GET http://localhost:3001/#/search?q=x HTTP/1.1\r\nHost: localhost:3001";
+        assertEquals(
+                "GET http://localhost:3001/ HTTP/1.1\r\nHost: localhost:3001",
+                PtkAlertHandler.stripFragmentFromRequestLine(header));
+    }
+
+    @Test
+    void encodedHashInPathIsNotStrippedFromRequestLine() {
+        String header = "GET http://localhost:3001/a%23b?c=%23 HTTP/1.1\r\nHost: localhost:3001";
+        assertEquals(header, PtkAlertHandler.stripFragmentFromRequestLine(header));
+    }
+
+    @Test
+    void hashInHeaderValueIsNotStrippedFromRequestLine() {
+        String header = "GET http://localhost:3001/ HTTP/1.1\r\nReferer: http://localhost:3001/#/";
+        assertEquals(header, PtkAlertHandler.stripFragmentFromRequestLine(header));
+    }
+
     @BeforeEach
     void setUp() {
         PtkResourcesLoader loader = new PtkResourcesLoader();

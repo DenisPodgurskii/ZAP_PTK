@@ -436,19 +436,11 @@ public final class PtkAlertHandler {
             if (requestRaw != null && responseRaw != null) {
                 msg = new HttpMessage();
                 String[] headBody = splitHeaderBody(requestRaw);
-                msg.setRequestHeader(headBody[0]);
+                msg.setRequestHeader(stripFragmentFromRequestLine(headBody[0]));
                 msg.setRequestBody(headBody[1]);
                 headBody = splitHeaderBody(responseRaw);
                 msg.setResponseHeader(headBody[0]);
                 msg.setResponseBody(headBody[1]);
-                String uriStr = msg.getRequestHeader().getURI().toString();
-                int fragmentOffset = uriStr.indexOf("%23");
-                if (fragmentOffset > 0) {
-                    // Strip URL fragment - fragments are client-side only and absent from Sites
-                    // Tree
-                    msg.getRequestHeader()
-                            .setURI(new URI(uriStr.substring(0, fragmentOffset), true));
-                }
                 // A message captured by PTK: the scanner type is neither passively scanned nor
                 // shown in the History tab.
                 ref =
@@ -751,6 +743,32 @@ public final class PtkAlertHandler {
             LOGGER.debug("PTK could not find '{}' in Sites Tree: {}", uri, e.getMessage());
         }
         return null;
+    }
+
+    /**
+     * Removes any URL fragment from the request line of a raw request header. Fragments are
+     * client-side only and absent from the Sites Tree. This must happen before ZAP parses the
+     * header: ZAP encodes a literal '#' in the request line as %23, after which a fragment can no
+     * longer be told apart from an encoded '#' that is part of the path or query.
+     */
+    static String stripFragmentFromRequestLine(String header) {
+        int lineEnd = header.indexOf('\n');
+        String requestLine = lineEnd >= 0 ? header.substring(0, lineEnd) : header;
+        int uriStart = requestLine.indexOf(' ');
+        if (uriStart < 0) {
+            return header;
+        }
+        int uriEnd = requestLine.indexOf(' ', uriStart + 1);
+        if (uriEnd < 0) {
+            uriEnd = requestLine.endsWith("\r") ? requestLine.length() - 1 : requestLine.length();
+        }
+        int hash = requestLine.indexOf('#', uriStart + 1);
+        if (hash < 0 || hash >= uriEnd) {
+            return header;
+        }
+        return requestLine.substring(0, hash)
+                + requestLine.substring(uriEnd)
+                + (lineEnd >= 0 ? header.substring(lineEnd) : "");
     }
 
     private static String[] splitHeaderBody(String full) {

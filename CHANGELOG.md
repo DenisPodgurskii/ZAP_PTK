@@ -3,7 +3,7 @@ All notable changes to this add-on will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## Unreleased
+## 0.13.0 - 2026-12-23
 ### Changed
 - The PTK active scan rule (230000) has the superset of the scan policy tags of the PTK DAST and IAST rules,
   as it needs to be in a policy for any of them to be run.
@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   were not stored (the database rejected them), which could also leave the browser waiting several minutes to close.
 - Browsers launched by ZAP without the PTK browser extension (e.g. if it is disabled in the Selenium options)
   are ignored by PTK, previously their close was delayed while waiting for PTK and a misleading warning logged.
+- PTK alerts with a captured message whose URL has an encoded hash (%23) in its path or query
+  are raised on the correct URL, previously the URL was truncated at the encoded hash as if it were a fragment.
 
 ## 0.12.0 - 2026-12-16
 ### Added
